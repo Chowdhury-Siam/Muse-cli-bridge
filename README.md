@@ -4,7 +4,7 @@
 
 **Bring your personal Muse AI into OpenCode.**
 
-**V5 — Persistent tool protocol, leaner conversation initialization**
+**V6 — Verified thread recovery and resilient context reuse**
 
 An unofficial, local OpenAI-compatible bridge for coding, project analysis and everyday conversation.
 
@@ -13,7 +13,7 @@ An unofficial, local OpenAI-compatible bridge for coding, project analysis and e
 ![OpenCode](https://img.shields.io/badge/OpenCode-2.x-242424)
 [![License MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [V4 features](#v4-native-images-parallel-tools-and-automatic-updates) · [V5 protocol](docs/v5-protocol.md) · [Troubleshooting](#troubleshooting)
+[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [V4 features](#v4-native-images-parallel-tools-and-automatic-updates) · [V5 protocol](docs/v5-protocol.md) · [V6 recovery](docs/v6-recovery.md) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -47,6 +47,7 @@ flowchart LR
 - V4: experimental native inline image uploads through the existing streaming helper.
 - V4: independent read-only tool batches, with client-controlled execution.
 - V5: independently persisted per-thread tool catalogs, stable fingerprints, incremental catalog updates and protocol diagnostics.
+- V6: confirmed missing-session recovery, bounded pre-send retries, persistent state preservation and quieter Windows logs.
 - Existing Muse account and existing OpenCode providers remain usable; no separate official model API key is required by this bridge.
 
 ### Compatibility
@@ -433,7 +434,7 @@ Project slugs are case-sensitive, 1–64 characters, starting with a letter or d
 
 ## Efficient context and tool handling
 
-The bridge sends a compact tool protocol when needed. For recognized continuation requests it sends only new content and omits the exact assistant response already delivered. Fingerprint-only tracking persists across restarts; no full transcript is stored in the context record. A new conversation, missing record, unrecognized history rewrite or replacement remote thread uses the history-import policy below. V5 keeps the tool catalog independently of the local transcript: a new local chat or a restart does not by itself cause a full prime on a recognized Muse thread. Genuine tool changes use incremental updates. See [V5 protocol tracking](docs/v5-protocol.md). Failed requests do not advance the successful context record, although ambiguous delivery failures can still lead to duplicate retries.
+The bridge sends a compact tool protocol when needed. For recognized continuation requests it sends only new content and omits the exact assistant response already delivered. Fingerprint-only tracking persists across restarts; no full transcript is stored in the context record. A new conversation, missing record, unrecognized history rewrite or replacement remote thread uses the history-import policy below. V5 keeps the tool catalog independently of the local transcript: a new local chat or a restart does not by itself cause a full prime on a recognized Muse thread. Genuine tool changes use incremental updates. See [V5 protocol tracking](docs/v5-protocol.md). Failed requests do not advance the successful context record. V6 verifies missing sessions before replacement and does not automatically resend streaming requests after delivery becomes uncertain. Client-initiated retries can still duplicate messages.
 
 Tool outputs are **not** redundant merely because they appear as blue messages on Muse.ai. They provide essential new information for the coding agent. The bridge removes ANSI formatting, limits result size and preserves the beginning and end of oversized shell outputs. The protocol requests targeted reads and small outputs.
 
@@ -495,6 +496,12 @@ Invoke-RestMethod http://127.0.0.1:8787/v1/stats | ConvertTo-Json
 | `actual_token_usage` | `null`; not provided by the transport |
 
 Statistics are aggregated across routes and reset when the bridge restarts. The byte-based estimates exclude remote system prompts, server-side history and internal reasoning; they are not billing measurements. OpenAI-compatible usage fields may report zero even though Muse consumes tokens.
+
+## V6: Verified thread recovery
+
+V6 preserves a known Muse thread when a gateway response is ambiguous. Only the explicit gateway `404 / not_found / session not found` response, confirmed by two consecutive independent read-only history checks, authorizes replacement of a stored session. A reachable thread reuses the existing catalog and payload. Known transient streaming-helper failures before sending can retry twice (0.5 s and 1 s delays); after sending begins, the bridge does not automatically resend. A genuinely inaccessible thread still requires a new compact protocol. Recovery logs contain the decision and session IDs, not raw gateway payloads or message content.
+
+Existing V5 installations need no launcher, authentication or provider changes. The optional V4 supervisor can install the update after candidate tests and idle checks. Look for `Thread recovery: V6 confirmed missing sessions, safe pre-send retries` in the startup log. See [V6 thread recovery](docs/v6-recovery.md) for verification, failure handling and limitations.
 
 ## V5: Persistent protocol and incremental updates
 
@@ -651,7 +658,8 @@ Do not share state or credentials. Do not run multiple servers against the same 
 | `stream helper ended without a reply` | Verify the helper uses the venv Python; stop retries; compare direct CLI, non-streaming API, and foreground bridge behavior. |
 | `3221225794` / `0xC0000142` | Windows process initialization failure. Avoid `conhost --headless`, select Windows Console Host, and remove stale bridge processes before restarting. |
 | Black console at login | Check the default terminal host and the scheduled task's hidden PowerShell action. |
-| `NativeCommandError` in `bridge.log` | PowerShell 5.1 may format Python stderr logging as an error. Check for actual HTTP failures; ordinary HTTP 200 logs are not failures. |
+| `NativeCommandError` in `bridge.log` | V6 sends ordinary shim diagnostics to stdout on Windows to avoid PowerShell 5.1 wrapping them as errors. Other subprocess errors may still appear. Check the HTTP status and actual error. |
+| `full:thread-replaced` or `session not found` | Inspect `recovery` diagnostics and the saved thread ID. A confirmed missing session must be initialized again; do not delete state to troubleshoot. See [V6 recovery](docs/v6-recovery.md). |
 | Repeated context/protocol | The first turn may need tool definitions. V3 bounds historical imports by default. Choose Fresh to avoid prior local history or Full for detailed recovery. Check consecutive turns and restart persistence. |
 | Image/file attachment rejected | Enable experimental native image input as documented in [V4 features](docs/v4-features.md). A path or URL is not an uploaded image; unsupported formats and other binary files are rejected. |
 
@@ -699,7 +707,7 @@ cd "$HOME\muse-cli-bridge"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-On POSIX use `python3 -m unittest discover -s tests -v`. The V5 regression suite contains 100 tests and uses mocked transports, isolated state, local HTTP, a stub streaming helper, image frame fixtures and temporary local Git repositories. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
+On POSIX use `python3 -m unittest discover -s tests -v`. The V6 regression suite contains 121 tests and uses mocked transports, isolated state, local HTTP, a stub streaming helper, image frame fixtures and temporary local Git repositories. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
 
 | Source | Responsibility |
 | --- | --- |
@@ -726,6 +734,7 @@ On POSIX use `python3 -m unittest discover -s tests -v`. The V5 regression suite
 
 - [V4 native images, parallel tools and automatic updates](docs/v4-features.md)
 - [V5 persistent protocol and diagnostics](docs/v5-protocol.md)
+- [V6 verified thread recovery](docs/v6-recovery.md)
 - [How it works](docs/how-it-works.md)
 - [OpenCode integration](docs/opencode.md)
 - [Streaming implementation](docs/streaming.md)
