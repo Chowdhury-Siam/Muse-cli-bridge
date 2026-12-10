@@ -40,7 +40,7 @@ discovers it by resolving the muse-cli symlink. Stdlib +
 muse_cli only. Never reads or prints cookie values: auth is entirely
 inside muse_cli's connect(), as with the CLI itself.
 """
-import argparse, json, os, sys, threading, time
+import argparse, json, os, sys, threading, time, uuid
 
 _emit_lock = threading.Lock()
 
@@ -58,14 +58,61 @@ def transcript_text(payload):
     items = (msgs[-1] or {}).get("content") or []
     return "".join(it.get("text") or "" for it in items if isinstance(it, dict))
 
+def open_chat(gw, params):
+    """Keep the original text-only transport. For native images, split large
+    application bodies into 16 KiB frames (Noise messages have a 64 KiB limit).
+    Uses the public upstream gadget SDK image item shape and the installed
+    muse-cli protobuf classes; no browser credentials are extracted here.
+    """
+    if not any(item.get("type") == "image" for item in params.get("items", [])):
+        return gw._open("chat.stream", body=params)
+    raw = json.dumps(params, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("native image request exceeds 4 MiB serialized size")
+    if len(raw) <= 48 * 1024:
+        return gw._open("chat.stream", body=raw)
+    from muse_cli.gateway import ApplicationRequest, ServiceFrame, ROUTES, SERVICE_IDS
+    route = ROUTES["chat.stream"]
+    service = SERVICE_IDS.get(route.get("service", "daemon"), 0)
+    # The subscribe thread has already opened its stream; only this thread
+    # sends frames here. The gateway serializes encrypted sends internally.
+    sid = gw.stream
+    gw.stream += 1
+    req = ApplicationRequest(verb=route["http"], path=route["path"], body=b"", end_body=False)
+    for key, value in (("x-request-id", str(uuid.uuid4())), ("content-type", "application/json")):
+        h = req.headers.add()
+        h.key, h.value = key, value
+    frame = ServiceFrame(stream_id=sid)
+    frame.request.CopyFrom(req)
+    gw._send_envelope(service, frame.SerializeToString())
+    chunk_size = 16 * 1024
+    for offset in range(0, len(raw), chunk_size):
+        frame = ServiceFrame(stream_id=sid)
+        frame.body_chunk.data = raw[offset:offset + chunk_size]
+        frame.body_chunk.end_body = offset + chunk_size >= len(raw)
+        gw._send_envelope(service, frame.SerializeToString())
+    return sid
+
+
 def main():
     ap = argparse.ArgumentParser(prog="muse-stream",
         description="One streaming turn via muse-cli's gateway (NDJSON on stdout)")
     ap.add_argument("--thread", default=None, help="side chat id (default: main chat)")
     ap.add_argument("--wait", type=int, default=300, help="seconds to wait for the reply")
     ap.add_argument("--text-file", default=None, help="read message text from this file (default: stdin)")
+    ap.add_argument("--image-input", action="store_true", help="read JSON text/images envelope from stdin")
     a = ap.parse_args()
     text = open(a.text_file, encoding="utf-8").read() if a.text_file else sys.stdin.read()
+    images = []
+    if a.image_input:
+        try:
+            value = json.loads(text)
+            text, images = value["text"], value["images"]
+            if not isinstance(text, str) or not isinstance(images, list) or not all(isinstance(x, dict) and x.get("type") == "image" for x in images):
+                raise ValueError("invalid image envelope")
+        except (ValueError, TypeError, KeyError):
+            emit({"type": "error", "kind": "input", "message": "invalid image envelope"})
+            return 2
     os.environ.setdefault("MUSE_NO_UPDATE_CHECK", "1")
     try:
         from muse_cli.cli import load_config, connect, is_reply, fmt_event
@@ -148,11 +195,11 @@ def main():
     sub = threading.Thread(target=run_subscribe, daemon=True)
     sub.start()
     time.sleep(1.0)  # let the subscription register before the send
-    params = {"items": [{"type": "text", "text": text}],
+    params = {"items": [{"type": "text", "text": text}] + images,
               "node_id": cfg["node_id"], "capabilities": {}, **scope}
     try:
-        gw._open("chat.stream", body=params)
-    except GatewayError as e:
+        open_chat(gw, params)
+    except Exception as e:
         emit({"type": "error", "kind": "gateway", "status": getattr(e, "status", None),
               "message": str(e)})
         return 3
