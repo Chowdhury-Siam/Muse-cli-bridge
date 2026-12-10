@@ -4,6 +4,8 @@
 
 **Bring your personal Muse AI into OpenCode.**
 
+**V3 — Bounded history import**
+
 An unofficial, local OpenAI-compatible bridge for coding, project analysis and everyday conversation.
 
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
@@ -11,7 +13,7 @@ An unofficial, local OpenAI-compatible bridge for coding, project analysis and e
 ![OpenCode](https://img.shields.io/badge/OpenCode-2.x-242424)
 [![License MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [Troubleshooting](#troubleshooting)
+[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -38,6 +40,7 @@ flowchart LR
 - Firefox authentication on Windows without Chrome debugging or Agent Browser.
 - Silent Windows startup using Task Scheduler after initial setup.
 - Persistent context fingerprints to reduce repeated prompts and conversation replay after restarts.
+- V3 history import modes: Fresh, Compact (default), and Full. Old tool output is excluded from compact imports; active tool chains are preserved.
 - Optional separate Muse threads for individual projects.
 - Configurable shell-output budget, ANSI escape removal and local usage statistics.
 - Existing Muse account and existing OpenCode providers remain usable; no separate official model API key is required by this bridge.
@@ -53,7 +56,7 @@ flowchart LR
 | macOS | Upstream tested platform; POSIX launchers and muse-cli 0.3.14 |
 | Other clients | Upstream direct integrations: Goose, Pi and Aider; see [compatibility notes](docs/compatible-harnesses.md) |
 
-The V2 source has local regression tests for streaming, context management, project routing and usage diagnostics. The full V2 integration has not yet been verified against a live Windows Muse account. The earlier context-management version was tested on Windows through login, basic chat, restart persistence and shell-based project inspection.
+V3 builds on V2 with bounded history import. The automated suite covers streaming, context management, project routing, usage diagnostics and history-import modes. V2 passed 51 tests on Windows and its model endpoints, basic chat and usage statistics were exercised. Earlier context-management and silent startup were verified on Windows. V3 uses simulated transports in its regression suite; live Windows/Muse verification is still required.
 
 ## Windows 11 — Complete setup
 
@@ -393,7 +396,7 @@ Get-Content "$HOME\muse-cli-bridge\bridge.log" -Tail 30
 
 ## Separate project threads
 
-The default provider still uses one remote Muse thread. The optional V2 routes allow separate transcripts and persisted context for different projects.
+The default provider still uses one remote Muse thread. The optional project routes allow separate transcripts and persisted context for different projects.
 
 | Project | Base URL |
 | --- | --- |
@@ -426,7 +429,7 @@ Project slugs are case-sensitive, 1–64 characters, starting with a letter or d
 
 ## Efficient context and tool handling
 
-The bridge sends a compact tool protocol when needed. For recognized continuation requests it sends only new content and omits the exact assistant response already delivered. Fingerprint-only tracking persists across restarts; no full transcript is stored in the context record. A new conversation, changed tool protocol, missing record or unrecognized history rewrite may legitimately require context replay. Failed requests do not advance the successful context record, although ambiguous delivery failures can still lead to duplicate retries.
+The bridge sends a compact tool protocol when needed. For recognized continuation requests it sends only new content and omits the exact assistant response already delivered. Fingerprint-only tracking persists across restarts; no full transcript is stored in the context record. A new conversation, missing record, unrecognized history rewrite or replacement remote thread uses the history-import policy below. A changed tool protocol can require a new prime; it does not by itself require replaying a recognized transcript. Failed requests do not advance the successful context record, although ambiguous delivery failures can still lead to duplicate retries.
 
 Tool outputs are **not** redundant merely because they appear as blue messages on Muse.ai. They provide essential new information for the coding agent. The bridge removes ANSI formatting, limits result size and preserves the beginning and end of oversized shell outputs. The protocol requests targeted reads and small outputs.
 
@@ -437,6 +440,39 @@ $env:MUSE_SHIM_SHELL_CAP = "4000"
 ```
 
 The default is 8,000 characters; shell budgets are clamped to 2,000–8,000. Other tool results retain their 8,000-character cap. Smaller output may require additional tool calls. See [context management](docs/context-management.md) and [streaming](docs/streaming.md).
+
+### History import modes (V3)
+
+OpenCode may include its entire local conversation when you switch to a different provider or when the bridge cannot recognize the previous transcript. V3 avoids automatically copying large historical directory listings, source reads and tool traces into a new Muse thread.
+
+| Mode | Earlier local history | Latest user message and active tool chain |
+| --- | --- | --- |
+| **Compact** (default) | Recent bounded excerpts of user and ordinary assistant text; no old tool calls/results | Preserved through normal message rendering |
+| **Fresh** | Omitted, with a short notice | Preserved through normal message rendering |
+| **Full** | V2-style transcript replay, subject to the existing tool-result caps and system/developer omission policy | Preserved through normal message rendering |
+
+Compact is deterministic excerpting, **not** an AI-generated or relevance-ranked summary. By default the earlier-context block is limited to 1,600 characters (including labels and its notice), prioritizing recent messages. Individual user excerpts are limited to 480 characters and assistant excerpts to 240. Older details may be missing; re-read relevant files or use Full when resuming complex work. The latest user request, its following tool-call/result chain, tool protocol and any reset notice are outside this historical budget. Existing tool-output limits still apply. If no user-message boundary is present, or an active tool result refers to a tool call before the boundary, V3 conservatively retains the transcript rather than discard a dependency.
+
+To select a mode, add these lines **before the Python server command** in your existing Windows `Start-Muse.ps1`:
+
+```powershell
+$env:MUSE_SHIM_HISTORY_MODE = "compact"  # fresh, compact or full
+$env:MUSE_SHIM_HISTORY_CAP = "1600"      # compact only: 256–8000 characters
+```
+
+These are optional; V3 already defaults to Compact. Save the file and restart the existing task (administrator PowerShell, when no requests are in progress):
+
+```powershell
+Stop-ScheduledTask -TaskName "Muse AI Bridge"
+Start-ScheduledTask -TaskName "Muse AI Bridge"
+Get-Content "$HOME\muse-cli-bridge\bridge.log" -Tail 10
+```
+
+The startup log prints the configured mode and compact budget. On POSIX, set the same environment variables before launching the bridge (for example, `MUSE_SHIM_HISTORY_MODE=fresh muse-shim`). Settings are process-wide. Invalid mode names and non-integer budgets are rejected at startup; numeric budgets are clamped to the documented range.
+
+A recognized continuation still sends only the new messages, regardless of the mode; changing the policy does not force replay. These modes control **local transcript import**, not Muse's remote memory or account-wide context. Fresh does not clear previously posted messages or automatically create a new remote thread. Separate project routes still provide distinct threads; start a new OpenCode conversation for a genuinely unrelated project to avoid importing any prior project text. Compact can still include short excerpts from the old project if you reuse a conversation.
+
+See [history import details and verification](docs/history-import.md).
 
 ### Local usage statistics
 
@@ -527,7 +563,7 @@ The installer copies bridge code to `~/.local/share/muse-cli-bridge/` and script
 | Aider | `aider-muse` | [Aider](docs/aider.md) |
 | Gemini CLI | Extra translation layer required | [Gemini CLI](docs/gemini-cli.md) |
 
-Other clients with a compatible OpenAI-style endpoint may work, but are not guaranteed. Linux/WSL and the V2 changes have not been live-tested across all clients. See [compatible harnesses](docs/compatible-harnesses.md).
+Other clients with a compatible OpenAI-style endpoint may work, but are not guaranteed. Linux/WSL and the V3 changes have not been live-tested across all clients. See [compatible harnesses](docs/compatible-harnesses.md).
 
 ## Configuration reference
 
@@ -540,6 +576,8 @@ Other clients with a compatible OpenAI-style endpoint may work, but are not guar
 | `MUSE_BRIDGE_HOME` | `~/.local/share/muse-cli-bridge` | Installed bridge location |
 | `MUSE_SHIM_LOCAL_TITLE` | `1` | Locally answer recognized session title requests; `0` disables this |
 | `MUSE_SHIM_SHELL_CAP` | `8000` | Shell result character budget |
+| `MUSE_SHIM_HISTORY_MODE` | `compact` | History import on unrecognized context: `fresh`, `compact`, `full` |
+| `MUSE_SHIM_HISTORY_CAP` | `1600` | Compact historical-context budget in characters (256–8,000) |
 | `MUSE_SHIM_API_KEY` | `dummy` in setup | Placeholder supplied to OpenCode; not authentication |
 | `X-Muse-Session` | Client-dependent | Optional request header identifying local context within a route |
 
@@ -589,7 +627,7 @@ Do not share state or credentials. Do not run multiple servers against the same 
 | `3221225794` / `0xC0000142` | Windows process initialization failure. Avoid `conhost --headless`, select Windows Console Host, and remove stale bridge processes before restarting. |
 | Black console at login | Check the default terminal host and the scheduled task's hidden PowerShell action. |
 | `NativeCommandError` in `bridge.log` | PowerShell 5.1 may format Python stderr logging as an error. Check for actual HTTP failures; ordinary HTTP 200 logs are not failures. |
-| Repeated context/protocol | A first turn or context switch may replay history. Check consecutive turns and restart persistence in the same conversation. |
+| Repeated context/protocol | The first turn may need tool definitions. V3 bounds historical imports by default. Choose Fresh to avoid prior local history or Full for detailed recovery. Check consecutive turns and restart persistence. |
 | Image/file attachment rejected | Native binary inputs are unsupported by this transport. Use local file tools for supported text data; a file path is not an uploaded image. |
 
 ### Recover from a failed background launch
@@ -613,7 +651,7 @@ Only stop a process after confirming it is your stale `muse_shim.py` server. Nev
 
 ### Reset only the context tracker
 
-If the protocol or history appears inconsistent, stop the bridge and back up the specific `context-v1.json` record. Remove that record only, then restart. Keep `thread.json` and the login file intact. The next request may replay relevant context. This does not erase messages on Muse.ai. For project routes, see [the project state layout](docs/project-routing.md).
+If the protocol or history appears inconsistent, stop the bridge and back up the specific `context-v1.json` record. Remove that record only, then restart. Keep `thread.json` and the login file intact. The next request re-primes the protocol as needed and imports local history using the configured mode. This does not erase messages on Muse.ai. For project routes, see [the project state layout](docs/project-routing.md).
 
 ### Renew authentication
 
@@ -636,7 +674,7 @@ cd "$HOME\muse-cli-bridge"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-On POSIX use `python3 -m unittest discover -s tests -v`. The V2 regression suite contains 51 tests and uses mocked transports, isolated state, local HTTP and a stub streaming helper. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
+On POSIX use `python3 -m unittest discover -s tests -v`. The V3 regression suite contains 65 tests and uses mocked transports, isolated state, local HTTP and a stub streaming helper. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
 
 | Source | Responsibility |
 | --- | --- |
@@ -650,7 +688,8 @@ On POSIX use `python3 -m unittest discover -s tests -v`. The V2 regression suite
 ## Limitations and FAQ
 
 - **Is it free?** The bridge is MIT-licensed and needs no separate official API key. Muse account access, quotas, promotions and charges are governed by Muse; unlimited usage or applicability of promotional tokens is not guaranteed.
-- **Does it support images?** Not currently. The V2 transport is text-only; non-text content blocks are rejected instead of silently dropped. Native file/image uploads are not implemented.
+- **Does it support images?** Not currently. The transport is text-only; non-text content blocks are rejected instead of silently dropped. Native file/image uploads are not implemented.
+- **Why does the first message still contain instructions?** The first tool-enabled request for a new Muse thread needs a compact tool protocol. V3 limits the additional historical import, not that protocol or the active task.
 - **Why do tool calls appear on Muse.ai?** The bridge emulates tools through chat messages and converts the agent's tool requests into OpenCode tool calls. New results must be forwarded so Muse can reason over them.
 - **Can it run tools in parallel?** The bridge's protocol supports one tool call per reply and serializes remote sends. Project routes do not change this.
 - **Will it update automatically?** No unattended updater is included. Review and pull source updates manually.
