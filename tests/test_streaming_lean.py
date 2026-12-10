@@ -10,6 +10,7 @@ Run:  python3 -m unittest discover -s tests -v     (from the repo root)
 import importlib.util, io, json, os, pathlib, sys, tempfile, threading, unittest
 import urllib.request
 import urllib.error
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -85,6 +86,9 @@ class ShimServerCase(unittest.TestCase):
 
     def setUp(self):
         reset_context()
+        env = patch.dict(os.environ, {"MUSE_SHIM_HISTORY_MODE": "compact", "MUSE_SHIM_HISTORY_CAP": "1600"})
+        env.start()
+        self.addCleanup(env.stop)
         os.environ["MUSE_STREAM_CMD"] = STUB_CMD
         os.environ["STUB_MODE"] = "text"
         os.environ.pop("STUB_COUNTER", None)
