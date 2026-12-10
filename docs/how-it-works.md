@@ -27,7 +27,7 @@ There is no native function-calling channel through muse-cli, so the shim render
 
 ## Lean payload levers
 
-- Compact tool prime, sent once per thread per tool set, instead of full JSON schemas per turn.
+- V5 compact tool prime, persisted independently per remote thread; incremental updates for changed tool catalogs instead of replaying unchanged definitions. See [V5 protocol](v5-protocol.md).
 - Client system/developer prompts (tens of KB of harness boilerplate) are replaced by a one-line omission note; new user messages go through intact; earlier user messages on a context reset follow the selected import policy.
 - A single short user message is forwarded as just that message when the context and tool protocol are already established.
 - Session-title calls from the harness are answered locally from the user's own first message, at zero agent turns.
