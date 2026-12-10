@@ -19,7 +19,7 @@ All clients of the default route share a single Muse side chat. Explicit project
 
 - On startup and before the first send, the stored thread is verified (`muse-cli threads`, plus a history probe so archived threads count as existing).
 - If it is provably gone, exactly one new thread is created, its id saved, the protocol/context packet re-sent, and the turn continues. The bridge never fails a run because the thread was deleted, and never creates a second thread while a live stored one exists.
-- Clients resend local history on requests. Successful-turn fingerprints persist across restarts, so an extending transcript sends only new messages and skips a matching assistant reply. A verified trimmed-history overlap can also continue leanly. Unrecognized rewrites or switches replay supplied relevant history with a reset note to avoid discarding context. See [context management](context-management.md).
+- Clients resend local history on requests. Successful-turn fingerprints persist across restarts, so an extending transcript sends only new messages and skips a matching assistant reply. A verified trimmed-history overlap can also continue leanly. Unrecognized rewrites or switches use the configured [history-import mode](history-import.md), defaulting to a bounded Compact excerpt and retaining the active task and tool chain. See [context management](context-management.md).
 
 ## Prompt-mediated tool calls
 
@@ -28,7 +28,7 @@ There is no native function-calling channel through muse-cli, so the shim render
 ## Lean payload levers
 
 - Compact tool prime, sent once per thread per tool set, instead of full JSON schemas per turn.
-- Client system/developer prompts (tens of KB of harness boilerplate) are replaced by a one-line omission note; user messages go through intact.
+- Client system/developer prompts (tens of KB of harness boilerplate) are replaced by a one-line omission note; new user messages go through intact; earlier user messages on a context reset follow the selected import policy.
 - A single short user message is forwarded as just that message when the context and tool protocol are already established.
 - Session-title calls from the harness are answered locally from the user's own first message, at zero agent turns.
 - `/effort low|medium|high|max` appends effort instruction text to prompts; the command itself is intercepted and answered locally.
