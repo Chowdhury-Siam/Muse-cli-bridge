@@ -13,7 +13,7 @@ The default endpoint remains `http://127.0.0.1:8787/v1`. It continues to use the
 | Yutaka | `http://127.0.0.1:8787/projects/yutaka/v1` |
 | GateStream | `http://127.0.0.1:8787/projects/gatestream/v1` |
 
-Slugs are case-sensitive, 1–64 characters, letters/digits/hyphen/underscore, starting with a letter or digit. The model remains `muse-personal`. Each project gets its own persistent remote thread (`Terminal (Muse: auralis)`, etc.) and context fingerprint record. Only a real chat completion creates a thread; model discovery and health checks do not. Deleted threads are recreated when needed. The default thread is never used as a fallback for a project.
+Slugs are case-sensitive, 1–64 characters, letters/digits/hyphen/underscore, starting with a letter or digit. The model remains `muse-personal`. Each project gets its own persistent remote thread (`Terminal (Muse: auralis)`, etc.) and context fingerprint record. Only a real chat completion creates a thread; model discovery and health checks do not. Stored threads are replaced only after confirmed missing-session history probes (see [V6 recovery](v6-recovery.md)). The default thread is never used as a fallback for a project.
 
 The bridge does not infer the current project directory from chat contents or system prompts. Select the matching provider or explicitly set the corresponding base URL in your project configuration. For example, add the following entry inside the existing `providers` object in OpenCode 2.x (keep your original `muse-shim` and other providers):
 
