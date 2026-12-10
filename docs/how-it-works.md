@@ -13,9 +13,9 @@ A model API is a pipe to a model: stateless, no memory of you, no tools unless y
 3. **muse-cli** is the transport: the shim runs `muse-cli send --wait --thread <id>` for non-streaming turns, and `harness/muse_stream.py` (which imports the muse_cli package) for streaming turns.
 4. **Your personal Muse agent** receives the turn as a message in one persistent side chat on muse.ai and replies in that chat.
 
-## One thread for the whole terminal stack
+## Default thread and optional project routes
 
-All shim clients share a single Muse side chat. Its id lives in `~/.local/state/muse-cli-bridge/thread.json`. Rules:
+All clients of the default route share a single Muse side chat. Explicit project routes use independent side chats; see [project routing](project-routing.md). Its id lives in `~/.local/state/muse-cli-bridge/thread.json`. Rules:
 
 - On startup and before the first send, the stored thread is verified (`muse-cli threads`, plus a history probe so archived threads count as existing).
 - If it is provably gone, exactly one new thread is created, its id saved, the protocol/context packet re-sent, and the turn continues. The bridge never fails a run because the thread was deleted, and never creates a second thread while a live stored one exists.
@@ -35,7 +35,7 @@ There is no native function-calling channel through muse-cli, so the shim render
 
 ## Limits that are part of the design
 
-- **Single lane.** This shim serializes remote sends on the one shared thread, but it is not an independent per-client memory system. External clients writing to the same remote thread can still interfere.
+- **Single lane.** This shim serializes remote sends across all routes; separate project threads do not isolate account-wide memory. External clients writing to the same remote thread can still interfere.
 - **Chat-paced latency.** Every turn is a real chat turn with the agent's full server-side context, which no client payload change can strip.
-- **Zero usage numbers.** The transport exposes no token counts, so completions report usage as zeros.
+- **Zero usage numbers.** The transport exposes no token counts, so completions report usage as zeros. Local byte counters are available at `/v1/stats`, separate from billing.
 - **Unofficial transport.** muse-cli speaks reverse-engineered, unversioned muse.ai gateway interfaces (HTTPS auth with your browser cookie, then an encrypted Noise-XX WebSocket). They can change without notice.
