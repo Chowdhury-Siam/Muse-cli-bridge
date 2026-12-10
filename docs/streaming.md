@@ -11,7 +11,7 @@
 - The shim forwards each `delta` as its own SSE chunk the moment it lands. Assembled deltas matched the canonical history final byte for byte in live testing.
 - A reply that is a tool call is never streamed as text: a classifier buffers anything that could be the start of the `muse-tool` fence, and tool calls are delivered atomically at completion in the standard `tool_calls` shape.
 - If the delta stream stalls or dies, the helper falls back to polling chat history on a second connection, using muse-cli's own reply rules.
-- Non-streaming requests keep the plain `send --wait` path.
+- Non-streaming text requests keep the plain `send --wait` path. Opt-in native image requests use the helper for both response modes; V4 batches independent read-only tool calls atomically with SSE call indices. See [V4 features](v4-features.md).
 
 Exit codes for the helper: 0 final reply, 2 auth/import failure, 3 gateway failure, 4 timeout. The helper never reads or prints cookie values; authentication happens entirely inside muse_cli's connect, exactly as with the CLI itself.
 
