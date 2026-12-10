@@ -17,8 +17,8 @@ A model API is a pipe to a model: stateless, no memory of you, no tools unless y
 
 All clients of the default route share a single Muse side chat. Explicit project routes use independent side chats; see [project routing](project-routing.md). Its id lives in `~/.local/state/muse-cli-bridge/thread.json`. Rules:
 
-- On startup and before the first send, the stored thread is verified (`muse-cli threads`, plus a history probe so archived threads count as existing).
-- If it is provably gone, exactly one new thread is created, its id saved, the protocol/context packet re-sent, and the turn continues. The bridge never fails a run because the thread was deleted, and never creates a second thread while a live stored one exists.
+- On first use of a stored thread, V6 checks its history directly (an empty or archived history can still be accessible).
+- Two consecutive explicit missing-session history results are required before replacing a stored thread. Uncertain verification preserves the mapping. Recovery after a missing-session send rejection follows the same verification; a known pre-send transient failure can retry with bounded backoff. Streaming failures after send begins are not automatically resent. A genuine replacement requires a fresh protocol and the configured history import. See [V6 recovery](v6-recovery.md).
 - Clients resend local history on requests. Successful-turn fingerprints persist across restarts, so an extending transcript sends only new messages and skips a matching assistant reply. A verified trimmed-history overlap can also continue leanly. Unrecognized rewrites or switches use the configured [history-import mode](history-import.md), defaulting to a bounded Compact excerpt and retaining the active task and tool chain. See [context management](context-management.md).
 
 ## Prompt-mediated tool calls
