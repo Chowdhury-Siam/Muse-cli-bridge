@@ -10,7 +10,7 @@ A model API is a pipe to a model: stateless, no memory of you, no tools unless y
 
 1. **Harness** (OpenCode, Goose, Pi, or Aider) runs locally and owns the tools: shell, files, editors, executed on your computer under the harness's permission gates. It thinks it is talking to an OpenAI-compatible model endpoint.
 2. **muse-shim** (`harness/muse_shim.py`) is a standard-library Python HTTP server on `127.0.0.1:8787` exposing `GET /v1/models` and `POST /v1/chat/completions` for the single model `muse-personal`.
-3. **muse-cli** is the transport: the shim runs `muse-cli send --wait --thread <id>` for non-streaming turns, and `harness/muse_stream.py` (which imports the muse_cli package) for streaming turns.
+3. **muse-cli** is the transport: the shim runs `muse-cli send --wait --thread <id>` for non-streaming turns, and `harness/muse_stream.py` (which imports the muse_cli package) for streaming turns and optional native image input.
 4. **Your personal Muse agent** receives the turn as a message in one persistent side chat on muse.ai and replies in that chat.
 
 ## Default thread and optional project routes
@@ -23,7 +23,7 @@ All clients of the default route share a single Muse side chat. Explicit project
 
 ## Prompt-mediated tool calls
 
-There is no native function-calling channel through muse-cli, so the shim renders the harness's tool schemas into a compact prime (tool name, argument names and types, one-line description) and instructs the agent to answer either in plain text or with one fenced `muse-tool` block. The shim parses that block with a real JSON decoder and returns it as an OpenAI `tool_calls` response; the harness executes the tool; the result is rendered back, capped at 8,000 characters.
+There is no native function-calling channel through muse-cli, so the shim renders the harness's tool schemas into a compact prime (tool name, argument names and types, one-line description) and instructs the agent to answer either in plain text or with one fenced `muse-tool` block. The shim parses that block with a real JSON decoder and returns it as an OpenAI `tool_calls` response; the harness executes the tool; the result is rendered back, capped at 8,000 characters. V4 also accepts a single fenced JSON array of independent read-only calls, with result correlation by call position. See [V4 features](v4-features.md).
 
 ## Lean payload levers
 
