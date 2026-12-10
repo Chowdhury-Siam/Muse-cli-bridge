@@ -40,13 +40,19 @@ discovers it by resolving the muse-cli symlink. Stdlib +
 muse_cli only. Never reads or prints cookie values: auth is entirely
 inside muse_cli's connect(), as with the CLI itself.
 """
-import argparse, json, os, sys, threading, time, uuid
+import argparse, hashlib, json, os, sys, threading, time, uuid
 
 _emit_lock = threading.Lock()
 
 def emit(obj):
     with _emit_lock:
         print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+def emit_vm_identity(gateway):
+    vm_id = getattr(gateway, "vm_id", None)
+    if isinstance(vm_id, str) and vm_id:
+        emit({"type": "vm-identity", "fingerprint": hashlib.sha256(vm_id.encode("utf-8")).hexdigest()})
+
 
 def transcript_text(payload):
     """Canonical full text from a delta.message_done payload: the last
@@ -131,6 +137,7 @@ def main():
     try:
         cfg = load_config()
         gw = connect(cfg)
+        emit_vm_identity(gw)
     except AuthError as e:
         emit({"type": "error", "kind": "auth", "message": str(e)})
         return 2
@@ -232,6 +239,7 @@ def main():
     deadline = time.time() + 25
     try:
         gw2 = connect(cfg)
+        emit_vm_identity(gw2)
     except Exception:
         gw2 = None
     while gw2 is not None and time.time() < deadline:
