@@ -61,7 +61,7 @@ To force single-call compatibility, add before the launch line:
 $env:MUSE_SHIM_PARALLEL_TOOLS = "0"
 ```
 
-The bridge also respects an explicit `parallel_tool_calls: false` in the client's request. Changed protocol instructions trigger a one-time re-prime. Test in a scratch project using two independent reads; verify both tools and their results in OpenCode. Do not grant unrestricted permissions just to achieve parallelism.
+The bridge also respects an explicit `parallel_tool_calls: false` in the client's request. V5 sends an incremental policy update when the batching setting changes; a new remote thread still requires a full protocol. Test in a scratch project using two independent reads; verify both tools and their results in OpenCode. Do not grant unrestricted permissions just to achieve parallelism.
 
 ## 4. Automatic GitHub updates (opt-in)
 
