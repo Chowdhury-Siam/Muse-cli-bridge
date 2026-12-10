@@ -28,9 +28,23 @@ def main():
             f.write(str(n + 1))
         if n == 0:
             emit({"type": "error", "kind": "gateway",
-                  "message": "gateway status=404 payload='session not found'"})
+                  "stage": "pre-send", "status": 404,
+                  "message": "gateway status=404 payload=" + repr(json.dumps({"ok": False, "error": {"code": "not_found", "message": "session not found"}}))})
             return 3
         mode = "text"
+    if mode in ("preflight_transient", "postsend_missing", "unclassified_missing", "partial_missing"):
+        message = "gateway status=404 payload=" + repr(json.dumps({"ok": False, "error": {"code": "not_found", "message": "session not found"}}))
+        if mode == "preflight_transient":
+            emit({"type": "error", "kind": "history", "stage": "pre-send", "retryable": True,
+                  "status": 503, "message": "gateway status=503 payload='unavailable'"})
+        elif mode == "unclassified_missing":
+            emit({"type": "error", "kind": "gateway", "message": message})
+        else:
+            emit({"type": "send-started"})
+            if mode == "partial_missing":
+                emit({"type": "delta", "text": "partial"})
+            emit({"type": "error", "kind": "gateway", "stage": "send", "message": message})
+        return 3
     if mode == "error":
         emit({"type": "error", "kind": "timeout", "message": "no reply within 5s"})
         return 4
