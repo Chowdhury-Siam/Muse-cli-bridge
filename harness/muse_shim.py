@@ -77,15 +77,11 @@ session key and started a fresh thread whenever a client's history did
 not extend the previous one; a single Goose trial spawned nine
 "Terminal (muse-cli-bridge)" side chats that way.)
 
-ALWAYS RECREATE (standing rule): on every startup and
-before the first send, verify the stored dedicated thread still exists
-(muse-cli threads, with a muse-cli history probe for archived threads); if
-it is missing, deleted, or its send fails as not-found, create exactly one
-new thread with the standard title, persist its id to the shared store,
-resend the context/protocol packet, and continue. If the shared store was
-meanwhile updated (by another client of this shim) to a different live
-thread, adopt that one instead of creating. Never create a second thread while a live stored one
-exists, and never fail a run because the thread was deleted.
+V6 thread recovery: verify stored sessions with read-only history probes on
+first use and after explicit session-not-found errors. Two independent missing
+results are required before replacement. Transient or ambiguous failures keep
+existing state; only known pre-send failures may be retried automatically.
+A confirmed replacement still needs the compact protocol and active context.
 
 History handling: the last successfully delivered local transcript is
 tracked by a compact prefix fingerprint, count and returned assistant reply
@@ -102,7 +98,7 @@ local context within a route. See docs/project-routing.md.
 
 Localhost only by default (binds 127.0.0.1). Stdlib only.
 """
-import argparse, base64, binascii, hashlib, hmac, json, os, pathlib, re, shlex, shutil, subprocess, sys, threading, time, uuid
+import argparse, ast, base64, binascii, hashlib, hmac, json, os, pathlib, re, shlex, shutil, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAC_STATE = pathlib.Path.home() / ".local" / "state" / "muse-cli-bridge"
@@ -145,7 +141,8 @@ def _route(path):
     match = re.fullmatch(r"/projects/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(/.*)", path)
     return (match.group(1), match.group(2)) if match else (None, path)
 WAIT_DEFAULT = 300
-NOT_FOUND_MARKERS = ("not_found", "session not found", "status=404")
+RECOVERY_BACKOFF = (0.5, 1.0)  # two retries, pre-send operations only
+PROBE_TIMEOUT = 20
 RESET_NOTE = "[new local conversation; keep tool protocol; focus on current task]"
 TITLE_SYSTEM_MARKER = "Generate a short title"
 LEAN_MAX_CHARS = 600
@@ -259,10 +256,18 @@ _thread_loaded = False   # stored thread has been read/validated in this process
 _thread_origin = None    # "stored" | "created" (how _thread_id was obtained)
 
 class ThreadGoneError(RuntimeError):
-    """The stored thread was deleted server-side (gateway not_found)."""
+    """Explicit missing-session rejection, subject to independent verification."""
+    def __init__(self, message, *, retry_same=True):
+        super().__init__(message)
+        self.retry_same = retry_same
+
+class PreSendError(RuntimeError):
+    """A transient streaming-helper failure before any send was attempted."""
+
 
 def find_muse_cli():
     return shutil.which("muse-cli") or str(pathlib.Path.home() / ".local" / "bin" / "muse-cli")
+
 
 def _cli_json(argv, timeout):
     r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
@@ -270,19 +275,42 @@ def _cli_json(argv, timeout):
         raise RuntimeError(f"muse-cli {argv[1]} failed ({r.returncode}): {(r.stderr or r.stdout)[:600]}")
     return json.loads(r.stdout)
 
+
+def _gateway_error(text):
+    """Parse the actual GatewayError representation, not arbitrary substrings.
+    Return only status, code, message; never log untrusted raw payloads.
+    """
+    match = re.search(r"gateway status=(\d{3}) payload=(.+)$", str(text), re.M)
+    if not match:
+        return None, None, None
+    status = int(match.group(1))
+    try:
+        payload = ast.literal_eval(match.group(2))
+        value = json.loads(payload)
+        error = value.get("error") or {}
+        return status, error.get("code"), error.get("message")
+    except (ValueError, SyntaxError, TypeError, AttributeError):
+        return status, None, None
+
+
 def _looks_not_found(text):
-    low = str(text).lower()
-    return any(m in low for m in NOT_FOUND_MARKERS)
+    status, code, message = _gateway_error(text)
+    return (status == 404 and code == "not_found" and isinstance(message, str)
+            and message.strip().lower() == "session not found")
+
+
+def _recovery_log(message):
+    # No message text, image bytes, cookies or raw gateway payloads.
+    sys.stderr.write(f"[muse-shim] recovery {message}\n")
+
 
 # ---------------------------------------------------------------- thread
 
 def _save_thread(tid):
     try:
-        MAC_STATE.mkdir(parents=True, exist_ok=True)
-        THREAD_FILE.write_text(json.dumps(
-            {"thread_id": tid, "title": CHAT_TITLE}) + "\n")
-    except Exception:
-        pass
+        _atomic_json(THREAD_FILE, {"thread_id": tid, "title": CHAT_TITLE})
+    except OSError:
+        _recovery_log("warning=default-thread-state-not-persisted")
 
 def _load_stored_thread():
     """The shared store only. The retired shim-thread.json is never read:
@@ -303,29 +331,46 @@ def _retire_legacy_store():
     except Exception:
         pass
 
-def _thread_exists(tid):
-    """True unless the thread is provably gone. A live check via
-    `muse-cli threads` (active list) plus a `muse-cli history` probe
-    (archived threads still exist and must not be duplicated). Any
-    inconclusive failure counts as existing: never create a second thread
-    on a guess."""
-    cli = find_muse_cli()
+def _probe_thread(tid):
+    """One read-only history check. A successful empty history is live.
+    A generic 404, malformed response, auth failure or timeout is unknown.
+    """
     try:
-        rows = _cli_json([cli, "threads"], 60)
-        if isinstance(rows, list) and any(r.get("session_id") == tid for r in rows):
-            return True
-    except Exception:
-        pass
-    try:
-        r = subprocess.run([cli, "history", "--thread", tid, "--limit", "1"],
-                           capture_output=True, text=True, timeout=60)
+        r = subprocess.run([find_muse_cli(), "history", "--thread", tid, "--limit", "1"],
+                           capture_output=True, text=True, timeout=PROBE_TIMEOUT)
         if r.returncode == 0:
-            return True
-        if _looks_not_found((r.stderr or "") + (r.stdout or "")):
-            return False
-    except Exception:
+            return "live" if isinstance(json.loads(r.stdout), list) else "unknown"
+        error = (r.stderr or "") + "\n" + (r.stdout or "")
+        if _looks_not_found(error):
+            return "missing"
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return True
+    return "unknown"
+
+
+def _verify_thread(tid):
+    """Require two consecutive explicit missing-session responses. A positive
+    history result wins; uncertainty never authorizes creation. Retry only
+    this read-only operation with bounded exponential backoff.
+    """
+    missing = 0
+    for attempt in range(len(RECOVERY_BACKOFF) + 1):
+        result = _probe_thread(tid)
+        _recovery_log(f"probe thread={tid} attempt={attempt + 1} result={result}")
+        if result == "live":
+            return "live"
+        missing = missing + 1 if result == "missing" else 0
+        if missing >= 2:
+            return "missing"
+        if attempt < len(RECOVERY_BACKOFF):
+            time.sleep(RECOVERY_BACKOFF[attempt])
+    return "unknown"
+
+
+def _thread_exists(tid):
+    # Initial resolution keeps the existing mapping if the service is uncertain.
+    return _verify_thread(tid) != "missing"
+
 
 def _create_thread():
     cli = find_muse_cli()
@@ -338,7 +383,7 @@ def _create_thread():
 
 def ensure_thread():
     """Return the one shared terminal thread, creating it only when no
-    live stored thread exists (ALWAYS RECREATE). Startup consistency:
+    live or potentially reachable stored thread exists. Startup consistency:
     the resolved id is (re)written to the shared store, so a stale store
     is repaired from the live thread, never the other way round."""
     global _thread_id, _thread_loaded, _thread_origin
@@ -346,17 +391,18 @@ def ensure_thread():
         if _thread_id:
             return _thread_id
         if not _thread_loaded:
-            _thread_loaded = True
             stored = _load_stored_thread()
             if stored and _thread_exists(stored):
                 _thread_id = stored
+                _thread_loaded = True
                 _thread_origin = "stored"
                 _retire_legacy_store()
                 return _thread_id
             if stored:
                 sys.stderr.write(f"[muse-shim] stored thread {stored} no longer exists; "
-                                 "recreating it (ALWAYS RECREATE rule)\n")
+                                 "recreating it (confirmed missing)\n")
             _thread_id = _create_thread()
+            _thread_loaded = True
             _thread_origin = "created"
             _retire_legacy_store()
             return _thread_id
@@ -378,16 +424,16 @@ def _recreate_thread():
             _thread_id = stored
             _thread_loaded = True
             _thread_origin = "stored"
-            sys.stderr.write(f"[muse-shim] thread {old} was deleted; adopted the "
-                             f"shared store's live thread {stored} instead of "
+            sys.stderr.write(f"[muse-shim] thread {old} was confirmed missing; adopted the "
+                             f"shared store's replacement thread {stored} instead of "
                              "creating a second one\n")
             _retire_legacy_store()
             return _thread_id
         _thread_id = _create_thread()
         _thread_loaded = True
         _thread_origin = "created"
-        sys.stderr.write(f"[muse-shim] thread {old} was deleted; recreated as "
-                         f"{_thread_id} (ALWAYS RECREATE rule)\n")
+        sys.stderr.write(f"[muse-shim] thread {old} was confirmed missing; recreated as "
+                         f"{_thread_id} (confirmed missing)\n")
         _retire_legacy_store()
         return _thread_id
 
@@ -432,7 +478,7 @@ def cli_send(thread, text, wait):
         out = _cli_json([cli, "send", text, "--wait", str(wait), "--thread", thread], wait + 60)
     except RuntimeError as e:
         if _looks_not_found(e):
-            raise ThreadGoneError(str(e))
+            raise ThreadGoneError(str(e), retry_same=False) from e
         raise
     reply = (out.get("reply") or {}).get("text") or out.get("text") or ""
     if not reply:
@@ -499,19 +545,22 @@ def cli_send_stream(thread, text, wait, on_delta, images=None):
         except Exception:
             pass
         final, via, diverged, err = None, None, False, None
+        send_started = False
         for line in p.stdout:
             try:
                 ev = json.loads(line)
             except Exception:
                 continue
             kind = ev.get("type")
+            if kind in ("send-started", "sent", "start", "delta", "final"):
+                send_started = True
             if kind == "delta":
                 if ev.get("text"):
                     on_delta(ev["text"])
             elif kind == "final":
                 final, via, diverged = ev.get("text") or "", ev.get("via"), bool(ev.get("diverged"))
             elif kind == "error":
-                err = ev.get("message") or "muse-stream error"
+                err = ev
         p.wait()
     finally:
         killer.cancel()
@@ -523,9 +572,17 @@ def cli_send_stream(thread, text, wait, on_delta, images=None):
         if p.stdout:
             p.stdout.close()
     if final is None:
-        if err and _looks_not_found(err):
-            raise ThreadGoneError(err)
-        raise RuntimeError(err or f"stream helper ended without a reply (exit code {p.returncode})")
+        message = (err or {}).get("message") or f"stream helper ended without a reply (exit code {p.returncode})"
+        stage = (err or {}).get("stage")
+        if not send_started and stage == "pre-send":
+            if err.get("kind") in ("history", "gateway") and _looks_not_found(message):
+                raise ThreadGoneError(message)
+            if err.get("retryable") is True:
+                raise PreSendError(message)
+        if send_started:
+            status, _, _ = _gateway_error(message)
+            _recovery_log(f"send-outcome=uncertain status={status or 'unknown'} action=preserve-thread no-automatic-resend")
+        raise RuntimeError(message)
     return final, {"via": via, "diverged": diverged}
 
 class _StreamClassifier:
@@ -1227,6 +1284,48 @@ def _send_turn(thread, text, wait, plan, on_delta=None):
         return cli_send_stream(thread, text, wait, on_delta)
     return cli_send(thread, text, wait)
 
+def _deliver_turn(thread, text, wait, plan, key, messages, fns, project, parallel,
+                  on_delta=None, can_retry=lambda: True):
+    """Send a planned turn; retry only definite pre-send failures. A missing
+    thread must independently verify missing before any new thread is created.
+    Never commit context on failure. The HTTP caller commits the successful plan.
+    """
+    retries = 0
+    replaced = False
+    while True:
+        _record_attempt(text, plan.get("_images"))
+        try:
+            return _send_turn(thread, text, wait, plan, on_delta), plan
+        except ThreadGoneError as exc:
+            if not can_retry():
+                raise
+            _recovery_log(f"thread={thread} trigger=session-not-found status=404")
+            result = _verify_thread(thread)
+            if result == "missing" and not replaced:
+                old = thread
+                thread = _recreate_thread() if project is None else _project_thread(project, replace=thread)
+                replaced = True
+                _recovery_log(f"thread={old} action=replace-confirmed-missing replacement={thread}")
+                text, plan = prepare_turn(key, messages, fns, thread, force_context=True,
+                                          project=project, parallel=parallel)
+                _recovery_log(f"replacement-payload={len(text.encode('utf-8'))}B")
+                continue
+            if result != "live" or not exc.retry_same or retries >= len(RECOVERY_BACKOFF):
+                _recovery_log(f"thread={thread} verification={result} action=preserve-and-fail")
+                raise RuntimeError(f"Muse session check: {result}; no further automatic resend") from exc
+            reason = "session-reachable"
+        except PreSendError as exc:
+            if not can_retry() or retries >= len(RECOVERY_BACKOFF):
+                _recovery_log(f"thread={thread} action=preserve-and-fail reason=pre-send-retry-limit-or-reply-started")
+                raise
+            status, _, _ = _gateway_error(exc)
+            reason = f"pre-send-transient status={status or 'network'}"
+        delay = RECOVERY_BACKOFF[retries]
+        retries += 1
+        _recovery_log(f"thread={thread} action=retry-same-thread reason={reason} retry={retries} delay={delay}s")
+        time.sleep(delay)
+
+
 # ---------------------------------------------------------------- title calls
 
 OPENCODE_TITLE_HEAD = "Here is the first message of the conversation:"
@@ -1434,14 +1533,8 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("stream"):
                     self._stream_completion(body, thread, text, fns, key, plan, messages, project=project)
                     return
-                try:
-                    _record_attempt(text, plan.get("_images"))
-                    reply = _send_turn(thread, text, self.wait, plan)
-                except ThreadGoneError:
-                    thread = _recreate_thread() if project is None else _project_thread(project, replace=thread)
-                    text, plan = prepare_turn(key, messages, fns, thread, force_context=True, project=project, parallel=parallel)
-                    _record_attempt(text, plan.get("_images"))
-                    reply = _send_turn(thread, text, self.wait, plan)
+                reply, plan = _deliver_turn(thread, text, self.wait, plan, key, messages,
+                                            fns, project, parallel)
                 _record_reply(reply)
                 content, tool_calls = parse_reply(reply, fns, parallel)
                 commit_turn(plan, content, tool_calls, project)
@@ -1495,8 +1588,8 @@ class Handler(BaseHTTPRequestHandler):
     def _stream_completion(self, body, thread, text, fns, key, plan, messages, project=None):
         """True streaming: text deltas become SSE chunks as they land;
         a muse-tool reply is buffered whole and delivered atomically in
-        the classic shape. Thread-gone before the first byte follows the
-        ALWAYS RECREATE rule (recreate, re-prime, retry once)."""
+        the classic shape. V6 verifies missing sessions and only retries
+        safe pre-send failures before any reply data arrives."""
         writer = _SSEWriter(self, "chatcmpl-" + uuid.uuid4().hex[:24],
                             int(time.time()), body.get("model") or MODEL_ID)
         classifier = _StreamClassifier()
@@ -1507,17 +1600,9 @@ class Handler(BaseHTTPRequestHandler):
                 writer.content(out_piece)
 
         try:
-            try:
-                _record_attempt(text, plan.get("_images"))
-                final, _info = _send_turn(thread, text, self.wait, plan, on_delta)
-            except ThreadGoneError:
-                if writer.wrote:
-                    raise
-                thread = _recreate_thread() if project is None else _project_thread(project, replace=thread)
-                text, plan = prepare_turn(key, messages, fns, thread, force_context=True, project=project, parallel=parallel)
-                classifier = _StreamClassifier()
-                _record_attempt(text, plan.get("_images"))
-                final, _info = _send_turn(thread, text, self.wait, plan, on_delta)
+            (final, _info), plan = _deliver_turn(thread, text, self.wait, plan, key, messages,
+                                                fns, project, parallel, on_delta,
+                                                can_retry=lambda: not writer.wrote and not classifier.pending and classifier.mode is None)
             _record_reply(final)
             streamed = classifier.emitted_text()
             if classifier.mode == "tool":
@@ -1573,11 +1658,17 @@ def main():
         history_mode, history_cap = _history_mode(), _history_cap()
     except ValueError as exc:
         ap.error(str(exc))
+    # Windows PowerShell 5.1 wraps the first native stderr line as a
+    # NativeCommandError even for successful HTTP diagnostics. Keep routine
+    # shim logging on stdout on Windows; helper stdout remains NDJSON.
+    if os.name == "nt":
+        sys.stderr = sys.stdout
     Handler.wait = a.wait
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"muse-shim listening on http://{a.host}:{a.port}/v1 (model {MODEL_ID}; transport muse-cli)", flush=True)
     print(f"History import: {history_mode} (compact budget {history_cap} characters)", flush=True)
     print("Protocol tracking: persistent V5 catalog, incremental updates enabled", flush=True)
+    print("Thread recovery: V6 confirmed missing sessions, safe pre-send retries", flush=True)
     print(f"Native images: {'experimental enabled' if images_enabled() else 'disabled'}; parallel read-only tools: {'enabled' if _parallel_allowed({}) else 'disabled'}", flush=True)
     try:
         srv.serve_forever()
