@@ -198,7 +198,7 @@ class TestHistoryImportHTTP(ShimServerCase):
                 raise shim.ThreadGoneError("session not found")
             return "ok"
         messages = old_history() + [user("latest"), call("live", "LIVE"), result("live", "RESULT")]
-        with patch.dict(os.environ, {"MUSE_SHIM_HISTORY_MODE": "fresh"}), patch.object(shim, "cli_send", side_effect=reply), patch.object(shim, "_recreate_thread", return_value="replacement"):
+        with patch.dict(os.environ, {"MUSE_SHIM_HISTORY_MODE": "fresh"}), patch.object(shim, "cli_send", side_effect=reply), patch.object(shim, "_recreate_thread", return_value="replacement"), patch.object(shim, "_verify_thread", return_value="missing"):
             send(self.port, None, messages)
         self.assertEqual(sent[1][0], "replacement")
         self.assertIn("[tool result for shell]\nRESULT", sent[1][1])
