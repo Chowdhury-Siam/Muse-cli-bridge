@@ -1,0 +1,35 @@
+# Secrets and login material: NEVER commit these.
+cookies.txt
+**/cookies.txt
+agent-cookies.json
+*.har
+.env
+.env.*
+
+# Local config and bridge state (thread ids, sessions, effort level)
+config.json
+thread.json
+*-thread.json
+threads-by-dir.json
+dry-run-threads.json
+effort.json
+context-v1.json
+context-v1.json.*.tmp
+bridge.log
+*.jsonl
+sessions/
+shim.log
+nohup.out
+
+# Python noise
+__pycache__/
+*.pyc
+*.pyo
+
+# OS, editor, and temp noise
+.DS_Store
+*~
+*.bak
+*.swp
+*.tmp
+*.orig
