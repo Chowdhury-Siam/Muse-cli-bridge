@@ -109,27 +109,48 @@ MODEL_ID = "muse-personal"
 PROJECT_SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 _project_threads = {}
 _stats_lock = threading.Lock()
-_stats = {"attempts": 0, "completed": 0, "input_bytes": 0, "reply_bytes": 0, "image_input_bytes": 0}
+_STATS_DEFAULT = {"attempts": 0, "completed": 0, "input_bytes": 0, "reply_bytes": 0,
+                  "image_input_bytes": 0, "protocol_bytes": 0, "deferred_attempts": 0,
+                  "thread_creations": 0, "thread_replacements": 0, "same_thread_retries": 0,
+                  "recovery_failures": 0}
+_stats = dict(_STATS_DEFAULT)
+_route_stats = {}
 
-def _record_attempt(text, images=None):
-    with _stats_lock:
-        _stats["attempts"] += 1
-        _stats["input_bytes"] += len(text.encode("utf-8"))
-        _stats["image_input_bytes"] += sum(len(base64.b64decode(x["data_base64"])) for x in (images or []))
 
-def _record_reply(reply):
+def _count(project, **increments):
     with _stats_lock:
-        _stats["completed"] += 1
-        _stats["reply_bytes"] += len(reply.encode("utf-8"))
+        route = _route_stats.setdefault(project, dict(_STATS_DEFAULT))
+        for key, value in increments.items():
+            _stats[key] += value
+            route[key] += value
 
-def _stats_snapshot():
+
+def _record_attempt(text, images=None, *, project=None, plan=None):
+    _count(project, attempts=1, input_bytes=len(text.encode("utf-8")),
+           image_input_bytes=sum(len(base64.b64decode(x["data_base64"])) for x in (images or [])),
+           protocol_bytes=(plan or {}).get("_protocol_bytes", 0),
+           deferred_attempts=int(bool((plan or {}).get("_deferred"))))
+
+
+def _record_reply(reply, project=None):
+    _count(project, completed=1, reply_bytes=len(reply.encode("utf-8")))
+
+
+def _stats_snapshot(project=None):
     with _stats_lock:
-        data = dict(_stats)
-    return {**data, "scope": "current process; remote send attempts and completed replies",
-            "image_input_bytes_scope": "decoded image bytes, separate from text/token estimates",
-            "rough_input_tokens_bytes_div_4": round(data["input_bytes"] / 4),
-            "rough_reply_tokens_bytes_div_4": round(data["reply_bytes"] / 4),
-            "actual_token_usage": None}
+        data = dict(_stats if project is None else _route_stats.get(project, _STATS_DEFAULT))
+        default = dict(_route_stats.get(None, _STATS_DEFAULT))
+    result = {**data, "scope": "current process; remote send attempts and completed replies",
+              "project": project, "protocol_bytes_scope": "included in input_bytes, not additional",
+              "image_input_bytes_scope": "decoded image bytes, separate from text/token estimates",
+              "rough_input_tokens_bytes_div_4": round(data["input_bytes"] / 4),
+              "rough_reply_tokens_bytes_div_4": round(data["reply_bytes"] / 4),
+              "actual_token_usage": None, "vm_observation": _read_vm_observation()}
+    if project is None:
+        result["default_route"] = default
+    result["recent_lifecycle"] = _read_lifecycle(project)
+    return result
+
 
 def _project_dir(project):
     if not isinstance(project, str) or not PROJECT_SLUG.fullmatch(project):
@@ -306,6 +327,66 @@ def _recovery_log(message):
 
 # ---------------------------------------------------------------- thread
 
+LIFECYCLE_LIMIT = 64
+
+
+def _lifecycle_path(project):
+    return (MAC_STATE if project is None else _project_dir(project)) / "lifecycle-v1.json"
+
+
+def _read_lifecycle(project):
+    try:
+        value = json.loads(_lifecycle_path(project).read_text(encoding="utf-8"))
+        if isinstance(value, list):
+            return [row for row in value[-LIFECYCLE_LIMIT:] if isinstance(row, dict)]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def _lifecycle(project, event, thread=None, **fields):
+    # Only fixed event names, known thread IDs and non-content metadata are passed here.
+    vm = _read_vm_observation()
+    row = {"at": int(time.time()), "event": event, "thread": thread,
+           "last_observed_vm": vm["fingerprint"] if vm else None, **fields}
+    try:
+        _atomic_json(_lifecycle_path(project), (_read_lifecycle(project) + [row])[-LIFECYCLE_LIMIT:])
+    except OSError:
+        _recovery_log("warning=lifecycle-state-not-persisted")
+    _recovery_log(f"lifecycle route={project or 'default'} event={event} thread={thread}")
+
+
+def _read_vm_observation():
+    try:
+        value = json.loads((MAC_STATE / "vm-v1.json").read_text(encoding="utf-8"))
+        if (isinstance(value, dict) and isinstance(value.get("fingerprint"), str)
+                and re.fullmatch(r"[a-f0-9]{64}", value["fingerprint"])):
+            return value
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _observe_vm(fingerprint):
+    # The helper hashes gw.vm_id before emitting. No extra network request,
+    # credential access or raw VM identity in the local state or logs.
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        return
+    prior = _read_vm_observation()
+    if prior and prior["fingerprint"] == fingerprint:
+        return
+    changed = bool(prior)
+    row = {"fingerprint": fingerprint, "observed_at": int(time.time()),
+           "previous_fingerprint": prior["fingerprint"] if prior else None,
+           "event": "changed" if changed else "first-observation"}
+    try:
+        _atomic_json(MAC_STATE / "vm-v1.json", row)
+    except OSError:
+        _recovery_log("warning=vm-state-not-persisted")
+    _recovery_log(f"vm={row['event']} fingerprint={fingerprint[:12]}")
+    # A changed VM is diagnostic only, never sufficient to discard a session.
+
+
 def _save_thread(tid):
     try:
         _atomic_json(THREAD_FILE, {"thread_id": tid, "title": CHAT_TITLE})
@@ -397,6 +478,7 @@ def ensure_thread():
                 _thread_loaded = True
                 _thread_origin = "stored"
                 _retire_legacy_store()
+                _lifecycle(None, "stored-thread-retained", _thread_id)
                 return _thread_id
             if stored:
                 sys.stderr.write(f"[muse-shim] stored thread {stored} no longer exists; "
@@ -405,6 +487,9 @@ def ensure_thread():
             _thread_loaded = True
             _thread_origin = "created"
             _retire_legacy_store()
+            _count(None, thread_creations=1, thread_replacements=int(bool(stored)))
+            _lifecycle(None, "replace-confirmed-missing" if stored else "created", _thread_id,
+                       previous_thread=stored)
             return _thread_id
     return _thread_id
 
@@ -430,6 +515,7 @@ def _recreate_thread():
             _retire_legacy_store()
             return _thread_id
         _thread_id = _create_thread()
+        _count(None, thread_creations=1)
         _thread_loaded = True
         _thread_origin = "created"
         sys.stderr.write(f"[muse-shim] thread {old} was confirmed missing; recreated as "
@@ -460,6 +546,8 @@ def _project_thread(project, *, replace=None):
         raise RuntimeError("invalid project thread state; recover the thread.json before retrying") from exc
     if isinstance(stored, str) and stored and stored != replace and _thread_exists(stored):
         _project_threads[project] = stored
+        if replace is None:
+            _lifecycle(project, "stored-thread-retained", stored)
         return stored
     out = _cli_json([find_muse_cli(), "session-start", "--title", f"Terminal (Muse: {project})"], 60)
     tid = out.get("session_id") or out.get("id")
@@ -469,6 +557,12 @@ def _project_thread(project, *, replace=None):
     # create blindly on retry in this process.
     _project_threads[project] = tid
     _atomic_json(path, {"thread_id": tid, "project": project})
+    if replace is None:
+        _count(project, thread_creations=1, thread_replacements=int(bool(stored)))
+        _lifecycle(project, "replace-confirmed-missing" if stored else "created", tid,
+                   previous_thread=stored)
+    else:
+        _count(project, thread_creations=1)
     return tid
 
 
@@ -554,7 +648,9 @@ def cli_send_stream(thread, text, wait, on_delta, images=None):
             kind = ev.get("type")
             if kind in ("send-started", "sent", "start", "delta", "final"):
                 send_started = True
-            if kind == "delta":
+            if kind == "vm-identity":
+                _observe_vm(ev.get("fingerprint"))
+            elif kind == "delta":
                 if ev.get("text"):
                     on_delta(ev["text"])
             elif kind == "final":
@@ -713,12 +809,11 @@ def _batch_instruction(fns, parallel):
 def prime_text(fns, parallel=True):
     lines = "\n".join(compact_tool_line(fn) for fn in sorted(fns, key=lambda fn: fn["name"]))
     return ("[muse-shim protocol: local coding tools (arg types; ? = optional):\n" + lines +
-            "\nTo call a tool, reply ONLY with a fenced block: ```muse-tool "
-            '{"tool":"<name>","args":{<arguments>}} ```.' + " Use exact argument names. " +
+            "\nTool replies: ONLY one fenced block: ```muse-tool "
+            '{"tool":"<name>","args":{<arguments>}} ```.' + " Exact argument names. " +
             _batch_instruction(fns, parallel) +
-            " Results arrive as user messages; batch results are numbered. Act on the current task, "
-            "not on setup. Otherwise reply in plain text. Use narrow reads/searches and compact shell output; "
-            "request missing parts if truncated. Be concise.]" )
+            " User messages carry tool results (batches numbered). Act on tasks, not setup. "
+            "Otherwise plain text. Narrow reads/searches, compact shell output; request missing truncated parts. Be concise.]" )
 
 
 def _protocol_path(project=None):
@@ -1104,7 +1199,54 @@ def _history_import(messages, mode, cap):
     return header + "\n".join(reversed(excerpts)), active
 
 
-def prepare_turn(key, messages, fns, thread, *, force_context=False, project=None, parallel=True):
+_SIMPLE_GREETING = re.compile(r"(?:hi|hello|hey|good morning|good afternoon|good evening)[!.?]*", re.I)
+_SIMPLE_ARITHMETIC = re.compile(r"(?:what is\s+|what's\s+|calculate\s+)?-?\d{1,12}(?:\.\d{1,6})?\s*[+*/×÷−-]\s*-?\d{1,12}(?:\.\d{1,6})?\s*[?=]?", re.I)
+
+
+def _simple_candidate(body, messages, project):
+    """Deliberately narrow: a standalone, unadorned greeting or arithmetic.
+    No guessing from keywords inside a longer request or active tool chain.
+    Never suppress named/required tool choice, attachments or conversation history.
+    """
+    if os.environ.get("MUSE_SHIM_LAZY_TOOLS", "1") == "0":
+        return False
+    if body.get("tool_choice") not in (None, "auto") or body.get("function_call") not in (None, "auto"):
+        return False
+    if any(route == project for route, _ in _pending_tools):
+        return False
+    relevant = [m for m in messages if m.get("role") not in ("system", "developer")]
+    if len(relevant) != 1 or relevant[0].get("role") != "user":
+        return False
+    m = relevant[0]
+    content = m.get("content")
+    if (m.get("tool_calls") or m.get("function_call") or m.get("attachments")
+            or m.get("tool_call_id") or m.get("name")):
+        return False
+    if isinstance(content, list):
+        if len(content) != 1 or not isinstance(content[0], dict) or content[0].get("type") != "text":
+            return False
+        content = content[0].get("text")
+    if not isinstance(content, str) or len(content) > 100 or "\n" in content or "\r" in content:
+        return False
+    text = content.strip()
+    return bool(_SIMPLE_GREETING.fullmatch(text) or _SIMPLE_ARITHMETIC.fullmatch(text))
+
+
+def _defer_catalog(fns, thread, current, project, force_context, simple_candidate):
+    if not fns or not simple_candidate:
+        return False
+    # An existing enabled catalog already costs nothing for an unchanged set;
+    # do not suspend/re-prime it for a greeting. A replacement has no catalog.
+    prior, _ = _read_protocol(project)
+    if not force_context and prior and prior["thread"] == thread and prior["enabled"]:
+        return False
+    if (not force_context and current and current.get("thread") == thread
+            and "protocol_revision" not in current and current.get("tools")):
+        return False  # preserve legacy migration/suspension semantics
+    return True
+
+
+def prepare_turn(key, messages, fns, thread, *, force_context=False, project=None, parallel=True, simple_candidate=False):
     """Plan a turn without advancing committed state. Caller holds _turn_lock.
 
     With one remote thread, only the active local transcript can safely use
@@ -1114,6 +1256,9 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
     retained. A reset never trims the active user/tool chain.
     """
     current = _load_context(project)
+    deferred = _defer_catalog(fns, thread, current, project, force_context, simple_candidate)
+    if deferred:
+        fns = []
     same_thread = bool(current and current["thread"] == thread)
     key_hash = _digest(key)
     relevant = [m for m in messages if m.get("role") not in ("system", "developer")]
@@ -1161,7 +1306,9 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
     plan = {"version": 1, "thread": thread, "key": key_hash,
             "count": len(hashes), "prefix": _digest(hashes), "reply": "",
             "tail": hashes[-8:], "tools": legacy_hash,
-            "protocol_revision": PROTOCOL_REVISION, "_protocol": protocol_record}
+            "protocol_revision": PROTOCOL_REVISION, "_protocol": protocol_record,
+            "_simple_candidate": simple_candidate, "_deferred": deferred,
+            "_protocol_bytes": len(prime.encode("utf-8"))}
     # Diagnostics contain no prompts, schemas, credentials or thread IDs.
     if extends:
         context_reason = "continued:prefix"
@@ -1177,6 +1324,8 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
         context_reason = "reset:local-session-changed"
     else:
         context_reason = "reset:transcript-mismatch"
+    if deferred:
+        protocol_reason = "deferred:simple" + (":" + protocol_reason if prime else "")
     sys.stderr.write(f"[muse-shim] protocol={protocol_reason} "
                      f"protocol_bytes={len(prime.encode('utf-8'))} "
                      f"context={context_reason}\n")
@@ -1189,13 +1338,13 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
     # with tools when no reset or prime is needed.
     if (not images and len(delta) == 1 and delta[0].get("role") == "user" and not need_prime
             and not history_note
-            and (not local_reset or (not fns and not current and not force_context))):
+            and (not local_reset or (not deferred and not fns and not current and not force_context))):
         raw = _message_text(delta[0])
         if raw.strip() and len(raw) <= LEAN_MAX_CHARS:
             return _with_effort(raw), plan
     parts = []
     if local_reset:
-        parts.append(RESET_NOTE)
+        parts.append("[new local conversation; reply in text]" if deferred else RESET_NOTE)
     if need_prime:
         parts.append(prime)
     if not continuing and protocol_reason.startswith("full:"):
@@ -1293,7 +1442,7 @@ def _deliver_turn(thread, text, wait, plan, key, messages, fns, project, paralle
     retries = 0
     replaced = False
     while True:
-        _record_attempt(text, plan.get("_images"))
+        _record_attempt(text, plan.get("_images"), project=project, plan=plan)
         try:
             return _send_turn(thread, text, wait, plan, on_delta), plan
         except ThreadGoneError as exc:
@@ -1305,23 +1454,32 @@ def _deliver_turn(thread, text, wait, plan, key, messages, fns, project, paralle
                 old = thread
                 thread = _recreate_thread() if project is None else _project_thread(project, replace=thread)
                 replaced = True
+                _count(project, thread_replacements=1)
+                _lifecycle(project, "replace-confirmed-missing", thread, previous_thread=old)
                 _recovery_log(f"thread={old} action=replace-confirmed-missing replacement={thread}")
                 text, plan = prepare_turn(key, messages, fns, thread, force_context=True,
-                                          project=project, parallel=parallel)
+                                          project=project, parallel=parallel,
+                                          simple_candidate=plan.get("_simple_candidate", False))
                 _recovery_log(f"replacement-payload={len(text.encode('utf-8'))}B")
                 continue
             if result != "live" or not exc.retry_same or retries >= len(RECOVERY_BACKOFF):
+                _count(project, recovery_failures=1)
+                _lifecycle(project, "preserve-and-fail", thread, verification=result)
                 _recovery_log(f"thread={thread} verification={result} action=preserve-and-fail")
                 raise RuntimeError(f"Muse session check: {result}; no further automatic resend") from exc
             reason = "session-reachable"
         except PreSendError as exc:
             if not can_retry() or retries >= len(RECOVERY_BACKOFF):
+                _count(project, recovery_failures=1)
+                _lifecycle(project, "pre-send-retry-exhausted", thread)
                 _recovery_log(f"thread={thread} action=preserve-and-fail reason=pre-send-retry-limit-or-reply-started")
                 raise
             status, _, _ = _gateway_error(exc)
             reason = f"pre-send-transient status={status or 'network'}"
         delay = RECOVERY_BACKOFF[retries]
         retries += 1
+        _count(project, same_thread_retries=1)
+        _lifecycle(project, "retry-same-thread", thread, retry=retries, reason=reason)
         _recovery_log(f"thread={thread} action=retry-same-thread reason={reason} retry={retries} delay={delay}s")
         time.sleep(delay)
 
@@ -1434,7 +1592,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"object": "list", "data": [
                 {"id": MODEL_ID, "object": "model", "created": 0, "owned_by": "muse-cli-bridge"}]})
         elif path in ("/v1/stats", "/stats"):
-            self._json(200, _stats_snapshot())
+            self._json(200, _stats_snapshot(project))
         elif path in ("/", "/health"):
             self._json(200, {"ok": True, "service": "muse-shim", "model": MODEL_ID,
                              "instance": os.environ.get("MUSE_SHIM_INSTANCE", ""), "maintenance": _maintenance})
@@ -1527,16 +1685,18 @@ class Handler(BaseHTTPRequestHandler):
             _last_activity = time.monotonic()
             try:
                 thread = ensure_thread() if project is None else _project_thread(project)
-                text, plan = prepare_turn(key, messages, fns, thread, project=project, parallel=parallel)
+                text, plan = prepare_turn(key, messages, fns, thread, project=project, parallel=parallel,
+                                          simple_candidate=_simple_candidate(body, messages, project))
                 sys.stderr.write(f"[muse-shim] payload {len(text.encode())}B "
-                                 f"stream={bool(body.get('stream'))} tools={len(fns)}\n")
+                                 f"stream={bool(body.get('stream'))} tools={len(fns)}"
+                                 f" active_tools={0 if plan.get('_deferred') else len(fns)}\n")
                 if body.get("stream"):
                     self._stream_completion(body, thread, text, fns, key, plan, messages, project=project)
                     return
                 reply, plan = _deliver_turn(thread, text, self.wait, plan, key, messages,
                                             fns, project, parallel)
-                _record_reply(reply)
-                content, tool_calls = parse_reply(reply, fns, parallel)
+                _record_reply(reply, project)
+                content, tool_calls = parse_reply(reply, [] if plan.get("_deferred") else fns, parallel)
                 commit_turn(plan, content, tool_calls, project)
                 if tool_calls:
                     _pending_tools.add((project, key))
@@ -1603,10 +1763,11 @@ class Handler(BaseHTTPRequestHandler):
             (final, _info), plan = _deliver_turn(thread, text, self.wait, plan, key, messages,
                                                 fns, project, parallel, on_delta,
                                                 can_retry=lambda: not writer.wrote and not classifier.pending and classifier.mode is None)
-            _record_reply(final)
+            _record_reply(final, project)
+            effective_fns = [] if plan.get("_deferred") else fns
             streamed = classifier.emitted_text()
             if classifier.mode == "tool":
-                content, tool_calls = parse_reply(final, fns, parallel)
+                content, tool_calls = parse_reply(final, effective_fns, parallel)
             elif classifier.mode == "text":
                 # Deltas already flowed; the canonical final can only add
                 # a suffix (assembled appends are byte-identical to the
@@ -1621,7 +1782,7 @@ class Handler(BaseHTTPRequestHandler):
                 content = final if final.startswith(streamed) else streamed
                 tool_calls = None
             else:
-                content, tool_calls = parse_reply(final, fns, parallel)
+                content, tool_calls = parse_reply(final, effective_fns, parallel)
             commit_turn(plan, content, tool_calls, project)
             if tool_calls:
                 _pending_tools.add((project, key))
@@ -1669,6 +1830,7 @@ def main():
     print(f"History import: {history_mode} (compact budget {history_cap} characters)", flush=True)
     print("Protocol tracking: persistent V5 catalog, incremental updates enabled", flush=True)
     print("Thread recovery: V6 confirmed missing sessions, safe pre-send retries", flush=True)
+    print(f"V7 session resilience: lazy tools {'enabled' if os.environ.get('MUSE_SHIM_LAZY_TOOLS', '1') != '0' else 'disabled'}; VM fingerprints and route diagnostics enabled", flush=True)
     print(f"Native images: {'experimental enabled' if images_enabled() else 'disabled'}; parallel read-only tools: {'enabled' if _parallel_allowed({}) else 'disabled'}", flush=True)
     try:
         srv.serve_forever()
