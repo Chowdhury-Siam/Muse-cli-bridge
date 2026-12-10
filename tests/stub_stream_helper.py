@@ -48,6 +48,8 @@ def main():
     if mode == "error":
         emit({"type": "error", "kind": "timeout", "message": "no reply within 5s"})
         return 4
+    if mode == "vm_identity":
+        emit({"type": "vm-identity", "fingerprint": "a" * 64})
     emit({"type": "baseline", "seq": 1})
     emit({"type": "sent"})
     emit({"type": "start", "message_id": "m1", "message_seq": 2})
