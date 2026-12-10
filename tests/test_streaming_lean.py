@@ -133,8 +133,9 @@ class TestShimStreaming(ShimServerCase):
         orig = shim._recreate_thread
         shim._recreate_thread = lambda: (calls.append(1), "test-thread-2")[1]
         try:
-            _code, raw = post(self.port, {"model": "muse-personal", "stream": True,
-                                          "messages": [{"role": "user", "content": "hi"}]})
+            with patch.object(shim, "_verify_thread", return_value="missing"):
+                _code, raw = post(self.port, {"model": "muse-personal", "stream": True,
+                                              "messages": [{"role": "user", "content": "hi"}]})
         finally:
             shim._recreate_thread = orig
         self.assertEqual(calls, [1])
@@ -299,6 +300,9 @@ class TestShimSharedStore(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="muse-shim-store-")
+        orig_exists, orig_create = shim._thread_exists, shim._create_thread
+        self.addCleanup(setattr, shim, "_thread_exists", orig_exists)
+        self.addCleanup(setattr, shim, "_create_thread", orig_create)
         self._orig = (shim.THREAD_FILE, shim.LEGACY_SHIM_THREAD_FILE,
                       shim._thread_id, shim._thread_loaded, shim._thread_origin)
         shim.THREAD_FILE = pathlib.Path(self.tmp) / "thread.json"
