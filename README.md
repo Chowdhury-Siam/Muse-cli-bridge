@@ -4,7 +4,7 @@
 
 **Bring your personal Muse AI into OpenCode.**
 
-**V3 — Bounded history import**
+**V4 — Native images, parallel tools & automatic updates**
 
 An unofficial, local OpenAI-compatible bridge for coding, project analysis and everyday conversation.
 
@@ -13,7 +13,7 @@ An unofficial, local OpenAI-compatible bridge for coding, project analysis and e
 ![OpenCode](https://img.shields.io/badge/OpenCode-2.x-242424)
 [![License MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [Troubleshooting](#troubleshooting)
+[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [V4 features](#v4-native-images-parallel-tools-and-automatic-updates) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -43,6 +43,9 @@ flowchart LR
 - V3 history import modes: Fresh, Compact (default), and Full. Old tool output is excluded from compact imports; active tool chains are preserved.
 - Optional separate Muse threads for individual projects.
 - Configurable shell-output budget, ANSI escape removal and local usage statistics.
+- V4: optional automatic Git updates with candidate tests, idle gating and guarded rollback.
+- V4: experimental native inline image uploads through the existing streaming helper.
+- V4: independent read-only tool batches, with client-controlled execution.
 - Existing Muse account and existing OpenCode providers remain usable; no separate official model API key is required by this bridge.
 
 ### Compatibility
@@ -56,7 +59,7 @@ flowchart LR
 | macOS | Upstream tested platform; POSIX launchers and muse-cli 0.3.14 |
 | Other clients | Upstream direct integrations: Goose, Pi and Aider; see [compatibility notes](docs/compatible-harnesses.md) |
 
-V3 builds on V2 with bounded history import. The automated suite covers streaming, context management, project routing, usage diagnostics and history-import modes. V2 passed 51 tests on Windows and its model endpoints, basic chat and usage statistics were exercised. Earlier context-management and silent startup were verified on Windows. V3 uses simulated transports in its regression suite; live Windows/Muse verification is still required.
+V3 builds on V2 with bounded history import. The automated suite covers streaming, context management, project routing, usage diagnostics and history-import modes. V2 passed 51 tests on Windows and its model endpoints, basic chat and usage statistics were exercised. Earlier context-management and silent startup were verified on Windows. V4 extends that suite with native-image framing, multiple tool calls, local Git update and rollback checks. Live Windows/Muse verification of the new features is still required.
 
 ## Windows 11 — Complete setup
 
@@ -492,6 +495,20 @@ Invoke-RestMethod http://127.0.0.1:8787/v1/stats | ConvertTo-Json
 
 Statistics are aggregated across routes and reset when the bridge restarts. The byte-based estimates exclude remote system prompts, server-side history and internal reasoning; they are not billing measurements. OpenAI-compatible usage fields may report zero even though Muse consumes tokens.
 
+## V4: Native images, parallel tools and automatic updates
+
+See [the complete V4 feature guide](docs/v4-features.md) for the exact setup steps, configuration examples, safety limits and rollback procedure. Existing installations should pull and test V4 once using the manual update steps below. The normal launcher remains compatible.
+
+- **Native images (experimental, opt-in):** add `$env:MUSE_SHIM_IMAGES = "1"` before the launch line in `Start-Muse.ps1`, change the chosen OpenCode provider's input capability to `["text", "image"]`, and restart the bridge and OpenCode. Supports inline PNG/JPEG/GIF/WebP up to four images and 2 MiB total per forwarded turn. Real image items are sent through the streaming helper. Local paths and remote URLs are not uploaded automatically. Live Muse gateway compatibility is unverified.
+- **Parallel tools:** enabled for independent read-only tool batches (up to eight) when the client permits them. Edit/write/shell calls remain sequential; OpenCode owns execution and approvals. Set `MUSE_SHIM_PARALLEL_TOOLS=0` for single-call compatibility.
+- **Automatic updates (opt-in):** replace the existing launch line with the supervisor command below after reviewing the repository and confirming it is your trusted `origin`. The supervisor checks at startup and every 30 minutes, stages tests in a temporary worktree, defers activation while busy, and attempts rollback on failed local health checks. It never force-pulls a diverged branch. Enabling it grants future commits from the trusted remote local execution rights.
+
+```powershell
+& $py -u harness/muse_supervisor.py --trusted-remote "https://github.com/Chowdhury-Siam/muse-cli-bridge.git" --interval 1800 --port 8787 --wait 600 *> "$PSScriptRoot\bridge.log"
+```
+
+Keep the existing scheduled task and terminal host. The URL must exactly match `git remote get-url origin`; change it only to a repository you explicitly trust. The updater is not enabled merely by pulling V4. Read the linked guide before enabling it.
+
 ## Updating an existing installation
 
 Do not reinstall Python, OpenCode, Firefox or the virtual environment for ordinary source updates. Keep the scheduled task, launcher and saved authentication.
@@ -563,7 +580,7 @@ The installer copies bridge code to `~/.local/share/muse-cli-bridge/` and script
 | Aider | `aider-muse` | [Aider](docs/aider.md) |
 | Gemini CLI | Extra translation layer required | [Gemini CLI](docs/gemini-cli.md) |
 
-Other clients with a compatible OpenAI-style endpoint may work, but are not guaranteed. Linux/WSL and the V3 changes have not been live-tested across all clients. See [compatible harnesses](docs/compatible-harnesses.md).
+Other clients with a compatible OpenAI-style endpoint may work, but are not guaranteed. Linux/WSL and the V4 changes have not been live-tested across all clients. See [compatible harnesses](docs/compatible-harnesses.md).
 
 ## Configuration reference
 
@@ -628,7 +645,7 @@ Do not share state or credentials. Do not run multiple servers against the same 
 | Black console at login | Check the default terminal host and the scheduled task's hidden PowerShell action. |
 | `NativeCommandError` in `bridge.log` | PowerShell 5.1 may format Python stderr logging as an error. Check for actual HTTP failures; ordinary HTTP 200 logs are not failures. |
 | Repeated context/protocol | The first turn may need tool definitions. V3 bounds historical imports by default. Choose Fresh to avoid prior local history or Full for detailed recovery. Check consecutive turns and restart persistence. |
-| Image/file attachment rejected | Native binary inputs are unsupported by this transport. Use local file tools for supported text data; a file path is not an uploaded image. |
+| Image/file attachment rejected | Enable experimental native image input as documented in [V4 features](docs/v4-features.md). A path or URL is not an uploaded image; unsupported formats and other binary files are rejected. |
 
 ### Recover from a failed background launch
 
@@ -674,12 +691,13 @@ cd "$HOME\muse-cli-bridge"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-On POSIX use `python3 -m unittest discover -s tests -v`. The V3 regression suite contains 65 tests and uses mocked transports, isolated state, local HTTP and a stub streaming helper. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
+On POSIX use `python3 -m unittest discover -s tests -v`. The V4 regression suite contains 81 tests and uses mocked transports, isolated state, local HTTP, a stub streaming helper, image frame fixtures and temporary local Git repositories. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
 
 | Source | Responsibility |
 | --- | --- |
 | `harness/muse_shim.py` | HTTP API, tool conversion, routing, context and metrics |
-| `harness/muse_stream.py` | Streaming transport helper |
+| `harness/muse_stream.py` | Streaming transport helper and experimental native images |
+| `harness/muse_supervisor.py` | Optional trusted Git update supervisor |
 | `harness/muse_auth.py` | Original upstream POSIX-oriented auth helper |
 | `harness/*-muse.sh` | POSIX client launchers |
 | `tests/` | Regression tests |
@@ -688,16 +706,17 @@ On POSIX use `python3 -m unittest discover -s tests -v`. The V3 regression suite
 ## Limitations and FAQ
 
 - **Is it free?** The bridge is MIT-licensed and needs no separate official API key. Muse account access, quotas, promotions and charges are governed by Muse; unlimited usage or applicability of promotional tokens is not guaranteed.
-- **Does it support images?** Not currently. The transport is text-only; non-text content blocks are rejected instead of silently dropped. Native file/image uploads are not implemented.
+- **Does it support images?** V4 adds opt-in experimental native inline image input, using the existing Muse CLI authentication and streaming helper. Other attachments remain unsupported; see the [V4 guide](docs/v4-features.md).
 - **Why does the first message still contain instructions?** The first tool-enabled request for a new Muse thread needs a compact tool protocol. V3 limits the additional historical import, not that protocol or the active task.
 - **Why do tool calls appear on Muse.ai?** The bridge emulates tools through chat messages and converts the agent's tool requests into OpenCode tool calls. New results must be forwarded so Muse can reason over them.
-- **Can it run tools in parallel?** The bridge's protocol supports one tool call per reply and serializes remote sends. Project routes do not change this.
-- **Will it update automatically?** No unattended updater is included. Review and pull source updates manually.
+- **Can it run tools in parallel?** V4 permits batches of independent read-only tools when the client allows them. The client controls actual execution and approval; remote Muse sends remain serialized.
+- **Will it update automatically?** V4 includes an opt-in trusted Git update supervisor. Manual updates remain the default; review the [V4 guide](docs/v4-features.md) before enabling unattended code execution.
 - **Is this an official model API?** No. The personal agent and internal transport can change without notice. The bridge cannot guarantee stable model limits, latency, accounting or continued access.
 - **Can it see every local file?** Muse receives text provided by the client. OpenCode controls local file and shell access; respect tool approvals and avoid exposing sensitive material. The bridge does not provide a new sandbox or permission boundary.
 
 ## Documentation
 
+- [V4 native images, parallel tools and automatic updates](docs/v4-features.md)
 - [How it works](docs/how-it-works.md)
 - [OpenCode integration](docs/opencode.md)
 - [Streaming implementation](docs/streaming.md)
