@@ -13,8 +13,8 @@ and should work the same way):
 
 Translation: incoming messages + OpenAI tool schemas are rendered into the
 muse-cli-bridge prompt protocol (the agent is taught to answer either in plain text
-or with ONE fenced ```muse-tool block whose "tool" is one of the caller's
-function names); a fenced reply is parsed back into an OpenAI `tool_calls`
+or with ONE fenced ```muse-tool block containing a single call or a batch
+of independent read-only calls); a fenced reply is parsed back into an OpenAI `tool_calls`
 response, plain text into a normal assistant message. Usage is reported
 as zeros (the transport exposes no token counts).
 
@@ -24,7 +24,8 @@ the thread and forwards each text chunk as its own SSE chunk the moment
 it lands. A reply that is a muse-tool call is never streamed as text: the
 classifier buffers anything that could be the fence and tool calls are
 delivered atomically at completion, in the same two-chunk shape this
-shim always used. Non-streaming requests keep the `send --wait` path.
+shim always used. Non-streaming text requests keep the `send --wait` path.
+Opt-in native image requests use the helper for either response mode.
 
 Lean payloads (also docs/streaming.md): the shim forwards as little as it can.
 (a) The protocol prime carries a COMPACT tool summary (name, arg
@@ -99,7 +100,7 @@ local context within a route. See docs/project-routing.md.
 
 Localhost only by default (binds 127.0.0.1). Stdlib only.
 """
-import argparse, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys, threading, time, uuid
+import argparse, base64, binascii, hashlib, hmac, json, os, pathlib, re, shlex, shutil, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAC_STATE = pathlib.Path.home() / ".local" / "state" / "muse-cli-bridge"
@@ -110,12 +111,13 @@ MODEL_ID = "muse-personal"
 PROJECT_SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 _project_threads = {}
 _stats_lock = threading.Lock()
-_stats = {"attempts": 0, "completed": 0, "input_bytes": 0, "reply_bytes": 0}
+_stats = {"attempts": 0, "completed": 0, "input_bytes": 0, "reply_bytes": 0, "image_input_bytes": 0}
 
-def _record_attempt(text):
+def _record_attempt(text, images=None):
     with _stats_lock:
         _stats["attempts"] += 1
         _stats["input_bytes"] += len(text.encode("utf-8"))
+        _stats["image_input_bytes"] += sum(len(base64.b64decode(x["data_base64"])) for x in (images or []))
 
 def _record_reply(reply):
     with _stats_lock:
@@ -126,6 +128,7 @@ def _stats_snapshot():
     with _stats_lock:
         data = dict(_stats)
     return {**data, "scope": "current process; remote send attempts and completed replies",
+            "image_input_bytes_scope": "decoded image bytes, separate from text/token estimates",
             "rough_input_tokens_bytes_div_4": round(data["input_bytes"] / 4),
             "rough_reply_tokens_bytes_div_4": round(data["reply_bytes"] / 4),
             "actual_token_usage": None}
@@ -239,6 +242,16 @@ CONTEXT_FILE = MAC_STATE / "context-v1.json"
 _context = None
 _context_loaded = False
 _turn_lock = threading.Lock()  # serialize sends, including streaming, on the shared thread
+_last_activity = time.monotonic()
+_pending_tools = set()
+_maintenance = False
+
+
+def _update_authorized(handler):
+    key = os.environ.get("MUSE_SHIM_UPDATE_KEY", "")
+    return bool(key and handler.client_address[0] in ("127.0.0.1", "::1")
+                and hmac.compare_digest(key, handler.headers.get("X-Muse-Update-Key", "")))
+
 _thread_id = None        # the one shim thread (in-memory)
 _thread_loaded = False   # stored thread has been read/validated in this process
 _thread_origin = None    # "stored" | "created" (how _thread_id was obtained)
@@ -462,7 +475,7 @@ def stream_helper_cmd():
         return None
     return [py, str(helper)]
 
-def cli_send_stream(thread, text, wait, on_delta):
+def cli_send_stream(thread, text, wait, on_delta, images=None):
     """One streaming turn via muse_stream.py. on_delta(chunk) is called
     with each reply text chunk as the agent writes it. Returns
     (final_text, {"via": ..., "diverged": bool}). Raises ThreadGoneError
@@ -472,12 +485,14 @@ def cli_send_stream(thread, text, wait, on_delta):
         raise RuntimeError("stream helper unavailable (muse_stream.py or the "
                            "muse-cli venv python not found)")
     argv = cmd + ["--wait", str(wait)] + (["--thread", thread] if thread else [])
-    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    if images:
+        argv.append("--image-input")
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
     killer = threading.Timer(wait + 120, p.kill)
     killer.start()
     try:
         try:
-            p.stdin.write(text)
+            p.stdin.write(json.dumps({"text": text, "images": images}) if images else text)
             p.stdin.close()
         except Exception:
             pass
@@ -600,15 +615,21 @@ def compact_tool_line(fn):
     line = f"- {fn['name']}({', '.join(args)})"
     return f"{line}: {desc}" if desc else line
 
-def prime_text(fns):
+PARALLEL_SAFE = {"read", "glob", "grep", "webfetch", "websearch"}
+MAX_PARALLEL = 8
+
+def prime_text(fns, parallel=True):
     lines = "\n".join(compact_tool_line(fn) for fn in fns)
+    safe = sorted(PARALLEL_SAFE & {fn["name"] for fn in fns})
+    batch = ("For independent read-only tools (" + ", ".join(safe) + "), you may send one fenced muse-tool block containing a JSON array of up to 8 {\"tool\": name, \"args\": object} calls. Never batch edits, shell commands, dependent operations, or tools that can mutate state. " if parallel and safe else "One call per reply. ")
     return ("[muse-shim protocol: you are being reached through an OpenAI-compatible shim by a local "
             "agent harness running on your computer. The harness offers these tools "
             "(arg names and types; ? marks an optional arg):\n"
             f"{lines}\n"
             "To call one tool, reply with ONLY a fenced block: ```muse-tool {\"tool\": \"<tool name>\", \"args\": {<arguments>}} ``` "
-            "using exactly the argument names listed for that tool. One call per reply. "
-            "Tool results will arrive as user messages containing the tool output. "
+            "using exactly the argument names listed for that tool. "
+            + batch +
+            "Tool results will arrive as user messages containing the tool output (batch results are numbered in call order). "
             "The messages after this one are real user tasks, not a setup handshake: act on them "
             "directly (call a tool or answer), and do not reply by merely acknowledging this protocol. "
             "When you are done, reply in plain text with no muse-tool fence. "
@@ -616,15 +637,75 @@ def prime_text(fns):
             "unnecessary tool calls. If output is truncated, request the missing relevant portion. "
             "Answer tersely: headline style, no restating context, no narrating tool use.]")
 
-def unsupported_input(messages):
+class ImageInputError(ValueError):
+    """Invalid or unsupported image/attachment input."""
+
+
+IMAGE_LIMIT = 2 * 1024 * 1024
+IMAGE_TOTAL_LIMIT = 2 * 1024 * 1024
+IMAGE_COUNT_LIMIT = 4
+BODY_LIMIT = 32 * 1024 * 1024
+IMAGE_PATTERN = re.compile(r"data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)\Z")
+
+
+def images_enabled():
+    return os.environ.get("MUSE_SHIM_IMAGES", "0") == "1"
+
+
+def _image_item(part):
+    src = part.get("image_url")
+    url = src.get("url") if isinstance(src, dict) else src
+    if not isinstance(url, str) or len(url) > (IMAGE_LIMIT * 4 // 3 + 128):
+        raise ImageInputError("image URL is missing or exceeds 2 MiB")
+    match = IMAGE_PATTERN.fullmatch(url)
+    if not match:
+        raise ImageInputError("only inline base64 PNG, JPEG, GIF or WebP images are accepted; remote URLs and file paths are not fetched")
+    mime, encoded = match.groups()
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise ImageInputError("invalid image base64") from None
+    valid = {"image/png": raw.startswith(b"\x89PNG\r\n\x1a\n"),
+             "image/jpeg": raw.startswith(b"\xff\xd8\xff"),
+             "image/gif": raw[:6] in (b"GIF87a", b"GIF89a"),
+             "image/webp": raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"}
+    if not raw or len(raw) > IMAGE_LIMIT or not valid[mime]:
+        raise ImageInputError("image is empty, too large or does not match the declared format")
+    return {"type": "image", "mime_type": mime,
+            "filename": "image-" + hashlib.sha256(raw).hexdigest()[:12] + "." + ("jpg" if mime == "image/jpeg" else mime.split("/")[1]),
+            "data_base64": encoded}, len(raw)
+
+
+def _collect_images(messages, *, validate_only=False):
+    images, size = [], 0
     for m in messages:
         if m.get("role") not in ("user", "tool"):
             continue
         content = m.get("content")
-        if isinstance(content, list):
-            for part in content:
-                if not isinstance(part, dict) or part.get("type") not in ("text", "input_text"):
-                    return True
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                raise ImageInputError("invalid content block")
+            if part.get("type") in ("text", "input_text"):
+                continue
+            if part.get("type") != "image_url" or not images_enabled():
+                raise ImageInputError("Muse bridge supports text input only unless MUSE_SHIM_IMAGES=1; unsupported attachment")
+            item, n = _image_item(part)
+            if validate_only:
+                continue
+            images.append(item)
+            size += n
+            if len(images) > IMAGE_COUNT_LIMIT or size > IMAGE_TOTAL_LIMIT:
+                raise ImageInputError("active turn exceeds four images or 2 MiB total")
+    return images
+
+
+def unsupported_input(messages):
+    try:
+        _collect_images(messages, validate_only=True)
+    except ValueError:
+        return True
     return False
 
 
@@ -644,6 +725,10 @@ def render_message(m):
                 "boilerplate; the muse-shim protocol and the user messages govern "
                 "this conversation)")
     content = _message_text(m)
+    if isinstance(m.get("content"), list):
+        n = sum(isinstance(x, dict) and x.get("type") == "image_url" for x in m["content"])
+        if n:
+            content += f"\n[{n} native image attachment(s) associated with this message, included in order]"
     if role == "tool":
         content = _ANSI_ESCAPE.sub("", content or "")
         cap = _shell_result_cap() if m.get("name") == "shell" else TOOL_RESULT_CAP
@@ -748,14 +833,26 @@ def _write_context(data, project=None):
 def _render_delta(messages, delta):
     # When a returned assistant tool call is omitted, its generated ID is
     # meaningless to Muse. Include the original tool name in its result.
-    names = {c.get("id"): (c.get("function") or {}).get("name")
-             for m in messages if m.get("role") == "assistant"
-             for c in m.get("tool_calls") or [] if c.get("id")}
+    names = {}
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        calls = m.get("tool_calls") or []
+        for i, c in enumerate(calls):
+            if c.get("id"):
+                name = (c.get("function") or {}).get("name") or "tool"
+                names[c["id"]] = (name, i + 1 if len(calls) > 1 else None)
     for m in delta:
-        if m.get("role") == "tool" and not m.get("name"):
-            name = names.get(m.get("tool_call_id"))
+        if m.get("role") == "tool":
+            name, index = names.get(m.get("tool_call_id"), (m.get("name"), None))
+            name = m.get("name") or name
             if name:
-                m = dict(m, name=name)
+                # Keep the unadorned name for output-budget selection.
+                rendered = render_message(dict(m, name=name))
+                if index is not None:
+                    rendered = rendered.replace(f"[tool result for {name}]", f"[tool result for {name}, batch call {index}]", 1)
+                yield rendered
+                continue
         yield render_message(m)
 
 
@@ -814,7 +911,7 @@ def _history_import(messages, mode, cap):
     return header + "\n".join(reversed(excerpts)), active
 
 
-def prepare_turn(key, messages, fns, thread, *, force_context=False, project=None):
+def prepare_turn(key, messages, fns, thread, *, force_context=False, project=None, parallel=True):
     """Plan a turn without advancing committed state. Caller holds _turn_lock.
 
     With one remote thread, only the active local transcript can safely use
@@ -845,7 +942,7 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
                 break
     previous_tools = current["tools"] if same_thread and not force_context else ""
     # Hash the actual compact protocol, not unused JSON schema detail/order.
-    prime = prime_text(sorted(fns, key=lambda fn: fn["name"])) if fns else ""
+    prime = prime_text(sorted(fns, key=lambda fn: fn["name"]), parallel=parallel) if fns else ""
     tools_hash = _digest(prime) if prime else ""
     need_prime = bool(prime and tools_hash != previous_tools)
     continuing = extends or bool(overlap)
@@ -870,9 +967,14 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
     plan = {"version": 1, "thread": thread, "key": key_hash,
             "count": len(hashes), "prefix": _digest(hashes), "reply": "",
             "tail": hashes[-8:], "tools": tools_hash or previous_tools}
+    # Native image bytes are only taken from the actual delta (not old known
+    # messages or compact history). Never persist image bytes in context state.
+    images = _collect_images(delta)
+    if images:
+        plan["_images"] = images
     # Preserve old exact short tool-less fast path; also allow simple follow-ups
     # with tools when no reset or prime is needed.
-    if (len(delta) == 1 and delta[0].get("role") == "user" and not need_prime
+    if (not images and len(delta) == 1 and delta[0].get("role") == "user" and not need_prime
             and not history_note
             and (not local_reset or (not fns and not current and not force_context))):
         raw = _message_text(delta[0])
@@ -897,7 +999,7 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
 def commit_turn(plan, content, tool_calls, project=None):
     """Only call after receiving a complete remote reply, before delivering it
     to the client. A failed send does not consume a message or prime."""
-    record = dict(plan, reply=_message_fingerprint({"role": "assistant",
+    record = dict({k: v for k, v in plan.items() if not k.startswith("_")}, reply=_message_fingerprint({"role": "assistant",
                   "content": content, "tool_calls": tool_calls or []}))
     _write_context(record, project)
 
@@ -912,24 +1014,55 @@ def _with_effort(text):
     app = effort_append()
     return f"{text}\n\n{app}" if app else text
 
-def parse_reply(reply):
-    """Return (content, tool_calls). One fenced muse-tool block -> tool_calls.
-    The JSON is extracted with a real decoder (raw_decode from the first
-    brace) because tool arguments nest objects; a non-greedy regex up to the
-    first closing brace silently truncates them."""
-    m = re.search(r"```muse-tool\s*", reply or "")
+def parse_reply(reply, fns=None, parallel=True):
+    """Decode a single call or one atomic JSON array. Validate the whole batch
+    before exposing any call to the client. Writes and shell remain sequential."""
+    m = re.match(r"\s*```muse-tool\s*", reply or "")
     if not m:
         return reply, None
     try:
-        start = reply.index("{", m.end())
-        req, _end = json.JSONDecoder().raw_decode(reply[start:])
-        name = req["tool"]
-        args = req.get("args", {})
-    except Exception:
-        return reply, None
-    call = {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
-            "function": {"name": name, "arguments": json.dumps(args)}}
-    return None, [call]
+        req, end = json.JSONDecoder().raw_decode(reply[m.end():].lstrip())
+    except (ValueError, TypeError):
+        raise ValueError("malformed muse-tool block") from None
+    requests = req if isinstance(req, list) else [req]
+    if not requests or len(requests) > MAX_PARALLEL:
+        raise ValueError("invalid tool batch size")
+    allowed = {fn["name"] for fn in fns} if fns is not None else None
+    suffix = reply[m.end():].lstrip()[end:].strip()
+    if suffix != "```":
+        raise ValueError("tool request must be a single complete fenced block")
+    if len(requests) > 1 and not parallel:
+        raise ValueError("client disabled parallel tool calls")
+    calls = []
+    for item in requests:
+        if not isinstance(item, dict) or not isinstance(item.get("tool"), str) or not isinstance(item.get("args", {}), dict):
+            raise ValueError("invalid tool call structure")
+        name, args = item["tool"], item.get("args", {})
+        if allowed is not None and name not in allowed:
+            raise ValueError("model requested a tool not offered by the client")
+        if len(requests) > 1 and name not in PARALLEL_SAFE:
+            raise ValueError("only independent read-only tools may be batched")
+        calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                      "function": {"name": name, "arguments": json.dumps(args)}})
+    return None, calls
+
+
+def _indexed_calls(calls):
+    return [dict(call, index=i) for i, call in enumerate(calls)]
+
+
+def _parallel_allowed(body):
+    return body.get("parallel_tool_calls", True) is not False and os.environ.get("MUSE_SHIM_PARALLEL_TOOLS", "1") != "0"
+
+
+def _send_turn(thread, text, wait, plan, on_delta=None):
+    images = plan.get("_images")
+    if images:
+        final, info = cli_send_stream(thread, text, wait, on_delta or (lambda _: None), images=images)
+        return (final, info) if on_delta else final
+    if on_delta:
+        return cli_send_stream(thread, text, wait, on_delta)
+    return cli_send(thread, text, wait)
 
 # ---------------------------------------------------------------- title calls
 
@@ -1041,16 +1174,54 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ("/v1/stats", "/stats"):
             self._json(200, _stats_snapshot())
         elif path in ("/", "/health"):
-            self._json(200, {"ok": True, "service": "muse-shim", "model": MODEL_ID})
+            self._json(200, {"ok": True, "service": "muse-shim", "model": MODEL_ID,
+                             "instance": os.environ.get("MUSE_SHIM_INSTANCE", ""), "maintenance": _maintenance})
         else:
             self._error(404, f"unknown path {self.path}")
+    def _update_control(self):
+        global _maintenance
+        if not _update_authorized(self):
+            self._error(404, "unknown path")
+            return
+        if self.path == "/internal/update-resume":
+            with _turn_lock:
+                _maintenance = False
+            self._json(200, {"ok": True})
+            return
+        if self.path == "/internal/update-stop":
+            if not _maintenance:
+                self._error(409, "bridge is not paused")
+                return
+            self._json(200, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        if not _turn_lock.acquire(blocking=False):
+            self._json(200, {"ready": False, "reason": "active request"})
+            return
+        try:
+            idle = max(30, int(os.environ.get("MUSE_SHIM_UPDATE_IDLE", "120")))
+            if _pending_tools or time.monotonic() - _last_activity < idle:
+                self._json(200, {"ready": False, "reason": "pending tools or recent activity"})
+                return
+            _maintenance = True
+            self._json(200, {"ready": True})
+        finally:
+            _turn_lock.release()
+
     def do_POST(self):
+        global _last_activity
+        if self.path in ("/internal/update-pause", "/internal/update-resume", "/internal/update-stop"):
+            self._update_control()
+            return
         project, path = _route(self.path)
         if path not in ("/v1/chat/completions", "/chat/completions"):
             self._error(404, f"unknown path {self.path}")
             return
         try:
             length = int(self.headers.get("Content-Length", 0))
+            if length < 0 or length > BODY_LIMIT:
+                self._error(413, "request body too large")
+                return
             body = json.loads(self.rfile.read(length) or b"{}")
         except Exception as e:
             self._error(400, f"bad JSON body: {e}")
@@ -1060,14 +1231,18 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, "muse-cli is not installed on this machine; run `muse-cli-bridge auth` first")
             return
         messages = body.get("messages") or []
-        if unsupported_input(messages):
-            self._error(400, "Muse bridge supports text input only; image/file content is not transported. Supply a text description or use local file tools for text files.")
+        try:
+            _collect_images(messages, validate_only=True)
+        except ValueError as exc:
+            self._error(400, str(exc))
             return
         fns = render_tools(body.get("tools"))
+        parallel = _parallel_allowed(body)
         # /effort commands are answered locally: no agent turn, no chat
         # traffic; the stored level steers later sends (see the effort
         # section above). Checked before any thread management.
-        effort_reply = detect_effort_command(messages)
+        has_images = any(isinstance(m.get("content"), list) and any(isinstance(x, dict) and x.get("type") == "image_url" for x in m["content"]) for m in messages)
+        effort_reply = None if has_images else detect_effort_command(messages)
         if effort_reply is not None:
             sys.stderr.write(f"[muse-shim] /effort answered locally: {effort_reply!r}\n")
             self._write_completion(body, effort_reply, None)
@@ -1075,7 +1250,7 @@ class Handler(BaseHTTPRequestHandler):
         # Client bookkeeping, answered locally: a session-title call is
         # not a user turn and never reaches the agent thread (it used to
         # cost a full agent round trip per client session).
-        if (not fns and os.environ.get("MUSE_SHIM_LOCAL_TITLE", "1") != "0"
+        if (not has_images and not fns and os.environ.get("MUSE_SHIM_LOCAL_TITLE", "1") != "0"
                 and is_title_call(messages)):
             title = local_title(messages)
             sys.stderr.write(f"[muse-shim] title call answered locally: {title!r}\n")
@@ -1084,28 +1259,41 @@ class Handler(BaseHTTPRequestHandler):
         key = self.headers.get("X-Muse-Session") or "default"
         # The one shared Muse chat cannot safely accept concurrent sends.
         with _turn_lock:
+            if _maintenance:
+                self._error(503, "Muse bridge is installing an update; retry shortly")
+                return
+            _last_activity = time.monotonic()
             try:
                 thread = ensure_thread() if project is None else _project_thread(project)
-                text, plan = prepare_turn(key, messages, fns, thread, project=project)
+                text, plan = prepare_turn(key, messages, fns, thread, project=project, parallel=parallel)
                 sys.stderr.write(f"[muse-shim] payload {len(text.encode())}B "
                                  f"stream={bool(body.get('stream'))} tools={len(fns)}\n")
                 if body.get("stream"):
                     self._stream_completion(body, thread, text, fns, key, plan, messages, project=project)
                     return
                 try:
-                    _record_attempt(text)
-                    reply = cli_send(thread, text, self.wait)
+                    _record_attempt(text, plan.get("_images"))
+                    reply = _send_turn(thread, text, self.wait, plan)
                 except ThreadGoneError:
                     thread = _recreate_thread() if project is None else _project_thread(project, replace=thread)
-                    text, plan = prepare_turn(key, messages, fns, thread, force_context=True, project=project)
-                    _record_attempt(text)
-                    reply = cli_send(thread, text, self.wait)
+                    text, plan = prepare_turn(key, messages, fns, thread, force_context=True, project=project, parallel=parallel)
+                    _record_attempt(text, plan.get("_images"))
+                    reply = _send_turn(thread, text, self.wait, plan)
                 _record_reply(reply)
-                content, tool_calls = parse_reply(reply)
+                content, tool_calls = parse_reply(reply, fns, parallel)
                 commit_turn(plan, content, tool_calls, project)
+                if tool_calls:
+                    _pending_tools.add((project, key))
+                else:
+                    _pending_tools.discard((project, key))
+            except ImageInputError as e:
+                self._error(400, str(e))
+                return
             except Exception as e:
                 self._error(502, str(e))
                 return
+            finally:
+                _last_activity = time.monotonic()
             self._write_completion(body, content, tool_calls)
 
     def _write_completion(self, body, content, tool_calls):
@@ -1120,6 +1308,8 @@ class Handler(BaseHTTPRequestHandler):
         created = int(time.time())
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         if body.get("stream"):
+            if tool_calls:
+                msg["tool_calls"] = _indexed_calls(tool_calls)
             chunk1 = {"id": completion_id, "object": "chat.completion.chunk", "created": created,
                       "model": body.get("model") or MODEL_ID,
                       "choices": [{"index": 0, "delta": msg, "finish_reason": None}]}
@@ -1147,6 +1337,7 @@ class Handler(BaseHTTPRequestHandler):
         writer = _SSEWriter(self, "chatcmpl-" + uuid.uuid4().hex[:24],
                             int(time.time()), body.get("model") or MODEL_ID)
         classifier = _StreamClassifier()
+        parallel = _parallel_allowed(body)
 
         def on_delta(piece):
             for out_piece in classifier.feed(piece):
@@ -1154,20 +1345,20 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             try:
-                _record_attempt(text)
-                final, _info = cli_send_stream(thread, text, self.wait, on_delta)
+                _record_attempt(text, plan.get("_images"))
+                final, _info = _send_turn(thread, text, self.wait, plan, on_delta)
             except ThreadGoneError:
                 if writer.wrote:
                     raise
                 thread = _recreate_thread() if project is None else _project_thread(project, replace=thread)
-                text, plan = prepare_turn(key, messages, fns, thread, force_context=True, project=project)
+                text, plan = prepare_turn(key, messages, fns, thread, force_context=True, project=project, parallel=parallel)
                 classifier = _StreamClassifier()
-                _record_attempt(text)
-                final, _info = cli_send_stream(thread, text, self.wait, on_delta)
+                _record_attempt(text, plan.get("_images"))
+                final, _info = _send_turn(thread, text, self.wait, plan, on_delta)
             _record_reply(final)
             streamed = classifier.emitted_text()
             if classifier.mode == "tool":
-                content, tool_calls = parse_reply(final)
+                content, tool_calls = parse_reply(final, fns, parallel)
             elif classifier.mode == "text":
                 # Deltas already flowed; the canonical final can only add
                 # a suffix (assembled appends are byte-identical to the
@@ -1182,10 +1373,14 @@ class Handler(BaseHTTPRequestHandler):
                 content = final if final.startswith(streamed) else streamed
                 tool_calls = None
             else:
-                content, tool_calls = parse_reply(final)
+                content, tool_calls = parse_reply(final, fns, parallel)
             commit_turn(plan, content, tool_calls, project)
             if tool_calls:
-                writer.chunk({"role": "assistant", "content": None, "tool_calls": tool_calls})
+                _pending_tools.add((project, key))
+            else:
+                _pending_tools.discard((project, key))
+            if tool_calls:
+                writer.chunk({"role": "assistant", "content": None, "tool_calls": _indexed_calls(tool_calls)})
                 writer.chunk({}, finish="tool_calls")
             else:
                 if classifier.mode is None and content:
@@ -1219,10 +1414,13 @@ def main():
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"muse-shim listening on http://{a.host}:{a.port}/v1 (model {MODEL_ID}; transport muse-cli)", flush=True)
     print(f"History import: {history_mode} (compact budget {history_cap} characters)", flush=True)
+    print(f"Native images: {'experimental enabled' if images_enabled() else 'disabled'}; parallel read-only tools: {'enabled' if _parallel_allowed({}) else 'disabled'}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        srv.server_close()
 
 if __name__ == "__main__":
     main()
