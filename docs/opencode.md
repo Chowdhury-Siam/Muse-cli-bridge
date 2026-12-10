@@ -54,3 +54,7 @@ Add the same provider block to your own OpenCode config, set `MUSE_SHIM_API_KEY=
 3. Resume: `opencode-muse run --session <id> "..."` continues a session; list sessions with `opencode session list` in the isolated environment.
 
 Known quirk: OpenCode generates a session title concurrently with the first turn; on the bridge's single-lane thread a trivial first reply can occasionally show the title text instead. Re-send the prompt; tool work was not affected in trials.
+
+## Optional project-specific providers
+
+See [project routing](project-routing.md) for independent Muse chat threads, project-specific provider entries and usage diagnostics. The original default provider is unchanged.
