@@ -33,3 +33,7 @@ __pycache__/
 *.swp
 *.tmp
 *.orig
+
+# Windows installation-specific files
+.venv/
+Start-Muse.ps1
