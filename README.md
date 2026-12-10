@@ -4,7 +4,7 @@
 
 **Bring your personal Muse AI into OpenCode.**
 
-**V4 — Native images, parallel tools & automatic updates**
+**V5 — Persistent tool protocol, leaner conversation initialization**
 
 An unofficial, local OpenAI-compatible bridge for coding, project analysis and everyday conversation.
 
@@ -13,7 +13,7 @@ An unofficial, local OpenAI-compatible bridge for coding, project analysis and e
 ![OpenCode](https://img.shields.io/badge/OpenCode-2.x-242424)
 [![License MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [V4 features](#v4-native-images-parallel-tools-and-automatic-updates) · [Troubleshooting](#troubleshooting)
+[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [V4 features](#v4-native-images-parallel-tools-and-automatic-updates) · [V5 protocol](docs/v5-protocol.md) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -46,6 +46,7 @@ flowchart LR
 - V4: optional automatic Git updates with candidate tests, idle gating and guarded rollback.
 - V4: experimental native inline image uploads through the existing streaming helper.
 - V4: independent read-only tool batches, with client-controlled execution.
+- V5: independently persisted per-thread tool catalogs, stable fingerprints, incremental catalog updates and protocol diagnostics.
 - Existing Muse account and existing OpenCode providers remain usable; no separate official model API key is required by this bridge.
 
 ### Compatibility
@@ -432,7 +433,7 @@ Project slugs are case-sensitive, 1–64 characters, starting with a letter or d
 
 ## Efficient context and tool handling
 
-The bridge sends a compact tool protocol when needed. For recognized continuation requests it sends only new content and omits the exact assistant response already delivered. Fingerprint-only tracking persists across restarts; no full transcript is stored in the context record. A new conversation, missing record, unrecognized history rewrite or replacement remote thread uses the history-import policy below. A changed tool protocol can require a new prime; it does not by itself require replaying a recognized transcript. Failed requests do not advance the successful context record, although ambiguous delivery failures can still lead to duplicate retries.
+The bridge sends a compact tool protocol when needed. For recognized continuation requests it sends only new content and omits the exact assistant response already delivered. Fingerprint-only tracking persists across restarts; no full transcript is stored in the context record. A new conversation, missing record, unrecognized history rewrite or replacement remote thread uses the history-import policy below. V5 keeps the tool catalog independently of the local transcript: a new local chat or a restart does not by itself cause a full prime on a recognized Muse thread. Genuine tool changes use incremental updates. See [V5 protocol tracking](docs/v5-protocol.md). Failed requests do not advance the successful context record, although ambiguous delivery failures can still lead to duplicate retries.
 
 Tool outputs are **not** redundant merely because they appear as blue messages on Muse.ai. They provide essential new information for the coding agent. The bridge removes ANSI formatting, limits result size and preserves the beginning and end of oversized shell outputs. The protocol requests targeted reads and small outputs.
 
@@ -495,6 +496,12 @@ Invoke-RestMethod http://127.0.0.1:8787/v1/stats | ConvertTo-Json
 
 Statistics are aggregated across routes and reset when the bridge restarts. The byte-based estimates exclude remote system prompts, server-side history and internal reasoning; they are not billing measurements. OpenAI-compatible usage fields may report zero even though Muse consumes tokens.
 
+## V5: Persistent protocol and incremental updates
+
+V5 reduces repeated tool instructions after new OpenCode chats and restarts. The protocol and transcript are tracked separately, on the actual remote thread. A known catalog can be reused even when the previous transcript cannot be matched. Changes to the available tools are sent as an incremental update rather than a full catalog. The common protocol instructions are shorter. Compatible V4 state migrates automatically.
+
+No launcher or OpenCode configuration changes are required when upgrading a working V4 installation. Look for `Protocol tracking: persistent V5 catalog` in the startup log and `protocol=reused protocol_bytes=0` in ordinary turns. The first tool-enabled request on a new Muse thread still needs initialization. See [the complete V5 guide](docs/v5-protocol.md) for migration, verification, reset and diagnostic details.
+
 ## V4: Native images, parallel tools and automatic updates
 
 See [the complete V4 feature guide](docs/v4-features.md) for the exact setup steps, configuration examples, safety limits and rollback procedure. Existing installations should pull and test V4 once using the manual update steps below. The normal launcher remains compatible.
@@ -545,7 +552,7 @@ Start-ScheduledTask -TaskName "Muse AI Bridge"
 
 If using a manual server instead, stop it and relaunch it after testing rather than using the scheduled-task commands. For ZIP-based updates, extract into a separate directory, back up the current source and review/copy the changed source and tests into the existing checkout; never overwrite the virtual environment or local launcher. Keep the last working commit available for rollback. If an update is rejected, restore the working source and start it again; do not leave the task stopped unintentionally.
 
-After updating, check `/v1/models`, send two follow-up prompts in one OpenCode conversation, restart the task, and send another prompt. Only the new message should be forwarded when the context is recognized. Test a small coding task as well. The first request after an update may re-prime the protocol.
+After updating, check `/v1/models`, send two follow-up prompts in one OpenCode conversation, restart the task, and send another prompt. Only the new message should be forwarded when the context is recognized. Test a small coding task as well. A compatible V4 catalog can migrate without a prime; a missing/incompatible protocol record or new remote thread may need one full prime.
 
 When publishing changes to GitHub, review `git status` and stage only intended source/documentation. Never upload `.venv/`, `Start-Muse.ps1`, logs, cookies or private state. See [.gitignore](.gitignore).
 
@@ -621,6 +628,7 @@ The bridge recognizes `/effort low`, `/effort medium`, `/effort high`, `/effort 
 | `.config/opencode/opencode.json` or `.jsonc` | OpenCode providers |
 | `.local/state/muse-cli-bridge/thread.json` | Default remote thread mapping |
 | `.local/state/muse-cli-bridge/context-v1.json` | Default context fingerprints |
+| `.local/state/muse-cli-bridge/protocol-v1.json` | Default remote tool-catalog fingerprints |
 | `.local/state/muse-cli-bridge/projects/` | Project thread mappings and fingerprints |
 | `.local/state/muse-cli-bridge/effort.json` | Saved effort instruction |
 | `muse-cli-bridge/.venv/` | Windows Python environment |
@@ -668,7 +676,7 @@ Only stop a process after confirming it is your stale `muse_shim.py` server. Nev
 
 ### Reset only the context tracker
 
-If the protocol or history appears inconsistent, stop the bridge and back up the specific `context-v1.json` record. Remove that record only, then restart. Keep `thread.json` and the login file intact. The next request re-primes the protocol as needed and imports local history using the configured mode. This does not erase messages on Muse.ai. For project routes, see [the project state layout](docs/project-routing.md).
+If history is inconsistent, stop the bridge, back up and remove only the affected `context-v1.json`. If Muse forgets the tool protocol, also back up and remove the affected `protocol-v1.json` (remove both for a complete local context reset). Keep `thread.json` and the login file intact. Restarting after a reset does not erase messages on Muse.ai. See [V5 reset and diagnostics](docs/v5-protocol.md) and [project state layout](docs/project-routing.md).
 
 ### Renew authentication
 
@@ -691,7 +699,7 @@ cd "$HOME\muse-cli-bridge"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-On POSIX use `python3 -m unittest discover -s tests -v`. The V4 regression suite contains 81 tests and uses mocked transports, isolated state, local HTTP, a stub streaming helper, image frame fixtures and temporary local Git repositories. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
+On POSIX use `python3 -m unittest discover -s tests -v`. The V5 regression suite contains 100 tests and uses mocked transports, isolated state, local HTTP, a stub streaming helper, image frame fixtures and temporary local Git repositories. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
 
 | Source | Responsibility |
 | --- | --- |
@@ -707,7 +715,7 @@ On POSIX use `python3 -m unittest discover -s tests -v`. The V4 regression suite
 
 - **Is it free?** The bridge is MIT-licensed and needs no separate official API key. Muse account access, quotas, promotions and charges are governed by Muse; unlimited usage or applicability of promotional tokens is not guaranteed.
 - **Does it support images?** V4 adds opt-in experimental native inline image input, using the existing Muse CLI authentication and streaming helper. Other attachments remain unsupported; see the [V4 guide](docs/v4-features.md).
-- **Why does the first message still contain instructions?** The first tool-enabled request for a new Muse thread needs a compact tool protocol. V3 limits the additional historical import, not that protocol or the active task.
+- **Why does the first message still contain instructions?** The first tool-enabled request for a genuinely new Muse thread needs a compact tool protocol. V5 retains this catalog across local conversations and restarts; changes use incremental updates. V3 still limits imported history, not the current task.
 - **Why do tool calls appear on Muse.ai?** The bridge emulates tools through chat messages and converts the agent's tool requests into OpenCode tool calls. New results must be forwarded so Muse can reason over them.
 - **Can it run tools in parallel?** V4 permits batches of independent read-only tools when the client allows them. The client controls actual execution and approval; remote Muse sends remain serialized.
 - **Will it update automatically?** V4 includes an opt-in trusted Git update supervisor. Manual updates remain the default; review the [V4 guide](docs/v4-features.md) before enabling unattended code execution.
@@ -717,6 +725,7 @@ On POSIX use `python3 -m unittest discover -s tests -v`. The V4 regression suite
 ## Documentation
 
 - [V4 native images, parallel tools and automatic updates](docs/v4-features.md)
+- [V5 persistent protocol and diagnostics](docs/v5-protocol.md)
 - [How it works](docs/how-it-works.md)
 - [OpenCode integration](docs/opencode.md)
 - [Streaming implementation](docs/streaming.md)
