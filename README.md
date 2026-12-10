@@ -4,7 +4,7 @@
 
 **Bring your personal Muse AI into OpenCode.**
 
-**V6 — Verified thread recovery and resilient context reuse**
+**V7 — Session resilience, lazy tool initialization and diagnostics**
 
 An unofficial, local OpenAI-compatible bridge for coding, project analysis and everyday conversation.
 
@@ -13,7 +13,7 @@ An unofficial, local OpenAI-compatible bridge for coding, project analysis and e
 ![OpenCode](https://img.shields.io/badge/OpenCode-2.x-242424)
 [![License MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [V4 features](#v4-native-images-parallel-tools-and-automatic-updates) · [V5 protocol](docs/v5-protocol.md) · [V6 recovery](docs/v6-recovery.md) · [Troubleshooting](#troubleshooting)
+[Windows setup](#windows-11--complete-setup) · [Silent startup](#silent-automatic-startup) · [Project threads](#separate-project-threads) · [History import](#history-import-modes-v3) · [V4 features](#v4-native-images-parallel-tools-and-automatic-updates) · [V5 protocol](docs/v5-protocol.md) · [V6 recovery](docs/v6-recovery.md) · [V7 resilience](docs/v7-resilience.md) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -48,6 +48,7 @@ flowchart LR
 - V4: independent read-only tool batches, with client-controlled execution.
 - V5: independently persisted per-thread tool catalogs, stable fingerprints, incremental catalog updates and protocol diagnostics.
 - V6: confirmed missing-session recovery, bounded pre-send retries, persistent state preservation and quieter Windows logs.
+- V7: lazy tool initialization for standalone greetings and arithmetic, shorter compatible protocol wording, VM fingerprints, bounded lifecycle records and route-level recovery statistics.
 - Existing Muse account and existing OpenCode providers remain usable; no separate official model API key is required by this bridge.
 
 ### Compatibility
@@ -495,13 +496,20 @@ Invoke-RestMethod http://127.0.0.1:8787/v1/stats | ConvertTo-Json
 | `rough_reply_tokens_bytes_div_4` | Approximate reply token estimate |
 | `actual_token_usage` | `null`; not provided by the transport |
 
-Statistics are aggregated across routes and reset when the bridge restarts. The byte-based estimates exclude remote system prompts, server-side history and internal reasoning; they are not billing measurements. OpenAI-compatible usage fields may report zero even though Muse consumes tokens.
+Statistics at `/v1/stats` are aggregated across routes and reset when the bridge restarts; V7 also exposes route-specific counters at `/projects/<slug>/v1/stats` and a `default_route` breakdown in the aggregate. Lifecycle records and the most recent VM identity observation persist separately. The byte-based estimates exclude remote system prompts, server-side history and internal reasoning; they are not billing measurements. OpenAI-compatible usage fields may report zero even though Muse consumes tokens.
 
 ## V6: Verified thread recovery
 
-V6 preserves a known Muse thread when a gateway response is ambiguous. Only the explicit gateway `404 / not_found / session not found` response, confirmed by two consecutive independent read-only history checks, authorizes replacement of a stored session. A reachable thread reuses the existing catalog and payload. Known transient streaming-helper failures before sending can retry twice (0.5 s and 1 s delays); after sending begins, the bridge does not automatically resend. A genuinely inaccessible thread still requires a new compact protocol. Recovery logs contain the decision and session IDs, not raw gateway payloads or message content.
+V6 preserves a known Muse thread when a gateway response is ambiguous. Only the explicit gateway `404 / not_found / session not found` response, confirmed by two consecutive independent read-only history checks, authorizes replacement of a stored session. A reachable thread reuses the existing catalog and payload. Known transient streaming-helper failures before sending can retry twice (0.5 s and 1 s delays); after sending begins, the bridge does not automatically resend. A genuinely inaccessible thread requires a new compact protocol when tools are needed. V7 can defer that initialization for a narrowly recognized standalone greeting or arithmetic question. Recovery logs contain the decision and session IDs, not raw gateway payloads or message content.
 
 Existing V5 installations need no launcher, authentication or provider changes. The optional V4 supervisor can install the update after candidate tests and idle checks. Look for `Thread recovery: V6 confirmed missing sessions, safe pre-send retries` in the startup log. See [V6 thread recovery](docs/v6-recovery.md) for verification, failure handling and limitations.
+
+## V7: Session resilience and lazy tools
+
+V7 avoids priming a new or replacement remote thread for a standalone greeting or basic arithmetic when the client offers optional tools. A known active catalog is reused without suspension. Coding tasks, attachments, conversation history, tool results and explicit tool choices retain the normal protocol. The first subsequent tool-enabled request initializes the catalog. Set `MUSE_SHIM_LAZY_TOOLS=0` in the launcher to opt out. No configuration change is required by default.
+
+V7 records a SHA-256 fingerprint of the VM identity already available to the streaming helper, plus bounded per-route session lifecycle events. VM changes are diagnostic only; V6's independent verification remains authoritative. No periodic polling or keep-alive sends are introduced. See [V7 resilience and verification](docs/v7-resilience.md).
+
 
 ## V5: Persistent protocol and incremental updates
 
@@ -707,7 +715,7 @@ cd "$HOME\muse-cli-bridge"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-On POSIX use `python3 -m unittest discover -s tests -v`. The V6 regression suite contains 121 tests and uses mocked transports, isolated state, local HTTP, a stub streaming helper, image frame fixtures and temporary local Git repositories. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
+On POSIX use `python3 -m unittest discover -s tests -v`. The V7 regression suite contains 138 tests and uses mocked transports, isolated state, local HTTP, a stub streaming helper, image frame fixtures and temporary local Git repositories. It does not authenticate to Muse or spend account tokens. Passing the suite does not prove full live-service compatibility.
 
 | Source | Responsibility |
 | --- | --- |
@@ -735,6 +743,7 @@ On POSIX use `python3 -m unittest discover -s tests -v`. The V6 regression suite
 - [V4 native images, parallel tools and automatic updates](docs/v4-features.md)
 - [V5 persistent protocol and diagnostics](docs/v5-protocol.md)
 - [V6 verified thread recovery](docs/v6-recovery.md)
+- [V7 session resilience and lazy tools](docs/v7-resilience.md)
 - [How it works](docs/how-it-works.md)
 - [OpenCode integration](docs/opencode.md)
 - [Streaming implementation](docs/streaming.md)
