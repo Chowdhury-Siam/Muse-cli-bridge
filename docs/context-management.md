@@ -1,6 +1,6 @@
 # Context management — local optimization update
 
-This update reduces repeat traffic between OpenCode (or another compatible harness) and Muse while retaining the upstream one-terminal-thread design. It does not change Muse's gateway, authentication, token accounting, or the user's Windows startup configuration.
+This update reduces repeat traffic between OpenCode (or another compatible harness) and Muse while retaining the upstream one-terminal-thread design for the default endpoint. See [project routing](project-routing.md) for opt-in separate project threads. It does not change Muse's gateway, authentication, token accounting, or the user's Windows startup configuration.
 
 ## What changes
 
@@ -21,7 +21,7 @@ To deliberately reset the bridge's context, stop its server, remove only `contex
 
 ## Limits
 
-- There is still one shared remote chat. Only the active local transcript is optimized; switching among projects can require replay. `X-Muse-Session` distinguishes local contexts when supplied by a client. If a client does not send a stable session ID, transcript fingerprints are the fallback; identical transcripts cannot be reliably distinguished. This is not independent per-project remote memory or isolation.
+- The default endpoint still uses one shared remote chat. Only its active local transcript is optimized; switching among projects can require replay. Explicit project routes maintain separate thread and context records. `X-Muse-Session` distinguishes local contexts when supplied by a client. If a client does not send a stable session ID, transcript fingerprints are the fallback; identical transcripts cannot be reliably distinguished. Session IDs alone do not provide independent per-project remote memory or isolation.
 - On the first request after installing the update, there is no persisted fingerprint for historical turns from the original bridge. A one-time setup/replay is expected. Previously posted Muse messages cannot be removed by this update.
 - Server-side Muse memory, tool execution count and real token usage remain outside the bridge's control. Usage remains reported as zero by the API, not because requests are free of token consumption.
 - System/developer content is still omitted under upstream's existing policy; this update does not add support for images, arbitrary rich attachments, native tool calling, or independent parallel Muse conversations.
