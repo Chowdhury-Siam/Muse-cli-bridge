@@ -19,6 +19,9 @@ def assistant(text):
 class TestContextManagement(unittest.TestCase):
     def setUp(self):
         reset_context()
+        env = patch.dict("os.environ", {"MUSE_SHIM_HISTORY_MODE": "compact", "MUSE_SHIM_HISTORY_CAP": "1600"})
+        env.start()
+        self.addCleanup(env.stop)
         self.fns = shim.render_tools([SHELL_TOOL])
 
     def turn(self, messages, reply="reply", calls=None, key="default", thread="remote-1", fns=None):
@@ -124,7 +127,8 @@ class TestContextManagement(unittest.TestCase):
         base = [user("first"), {"role": "tool", "content": "x" * 8000 + "a"}]
         self.turn(base, reply="answer")
         edited = [user("first"), {"role": "tool", "content": "x" * 8000 + "b"}, assistant("answer"), user("next")]
-        text = self.turn(edited)
+        with patch.dict("os.environ", {"MUSE_SHIM_HISTORY_MODE": "full"}):
+            text = self.turn(edited)
         self.assertIn(shim.RESET_NOTE, text)
         self.assertIn("[truncated 1 chars]", text)
 
