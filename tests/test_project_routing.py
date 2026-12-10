@@ -67,7 +67,7 @@ class TestProjectRouting(ShimServerCase):
             if len(sent) == 3:
                 raise shim.ThreadGoneError("session not found")
             return "ok"
-        with patch.object(shim, "_cli_json", side_effect=self.create), patch.object(shim, "_thread_exists", return_value=True), patch.object(shim, "cli_send", side_effect=reply):
+        with patch.object(shim, "_cli_json", side_effect=self.create), patch.object(shim, "_thread_exists", return_value=True), patch.object(shim, "_verify_thread", return_value="missing"), patch.object(shim, "cli_send", side_effect=reply):
             send(self.port, "A", [user("first")])
             send(self.port, "B", [user("other")])
             send(self.port, "A", [user("first"), assistant("ok"), user("second")])
