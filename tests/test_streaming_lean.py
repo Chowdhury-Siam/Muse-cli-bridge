@@ -45,6 +45,7 @@ def reset_context():
     shim._context = None
     shim._context_loaded = False
     shim.CONTEXT_FILE.unlink(missing_ok=True)
+    shim._protocol_path().unlink(missing_ok=True)
     shim._thread_origin = "created"
 
 
