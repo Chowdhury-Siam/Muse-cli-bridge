@@ -217,7 +217,7 @@ class TestContextHTTP(ShimServerCase):
             return "ok"
         initial = [user("first")]
         follow = initial + [assistant("ok"), user("next")]
-        with patch.object(shim, "cli_send", side_effect=send), patch.object(shim, "_recreate_thread", return_value="replacement"):
+        with patch.object(shim, "cli_send", side_effect=send), patch.object(shim, "_recreate_thread", return_value="replacement"), patch.object(shim, "_verify_thread", return_value="missing"):
             post(self.port, {"messages": initial, "tools": [SHELL_TOOL]})
             post(self.port, {"messages": follow, "tools": [SHELL_TOOL]})
         self.assertEqual(sent[1][1], "next")
