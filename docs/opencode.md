@@ -60,3 +60,7 @@ Known quirk: OpenCode generates a session title concurrently with the first turn
 See [project routing](project-routing.md) for independent Muse chat threads, project-specific provider entries and usage diagnostics. The original default provider is unchanged.
 
 V3 uses [history-import modes](history-import.md) to control the first request after switching or initializing a context. Use a new OpenCode conversation for unrelated projects.
+
+## V4 optional features
+
+See [V4 features](v4-features.md) for enabling experimental inline image input, trusted Git auto-updates and multi-tool batch compatibility. Existing text-only provider entries continue working unchanged.
