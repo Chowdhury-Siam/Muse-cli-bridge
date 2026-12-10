@@ -90,8 +90,8 @@ History handling: the last successfully delivered local transcript is
 tracked by a compact prefix fingerprint, count and returned assistant reply
 fingerprint, persisted atomically to context-v1.json. Continuing requests
 send only new messages, omitting the exact assistant reply already known by
-Muse. A switch, rewrite or thread recreation replays supplied relevant
-context, without system boilerplate. Tool protocol priming is tracked per
+Muse. A switch, rewrite or thread recreation uses the configured history
+import policy (compact by default), without system boilerplate. Tool protocol priming is tracked per
 active remote thread, and sends are serialized. The default URL retains
 its shared thread. Opt-in /projects/<slug>/v1 routes maintain independent
 remote threads and context fingerprints. X-Muse-Session identifies the
@@ -145,6 +145,23 @@ RESET_NOTE = "[new local conversation in the same terminal thread]"
 TITLE_SYSTEM_MARKER = "Generate a short title"
 LEAN_MAX_CHARS = 600
 TOOL_RESULT_CAP = 8000  # chars; past this a forwarded tool result is truncated
+HISTORY_MODE_DEFAULT = "compact"
+HISTORY_CAP_DEFAULT = 1600
+HISTORY_MODES = ("fresh", "compact", "full")
+
+
+def _history_mode():
+    mode = os.environ.get("MUSE_SHIM_HISTORY_MODE", HISTORY_MODE_DEFAULT).strip().lower()
+    if mode not in HISTORY_MODES:
+        raise ValueError("MUSE_SHIM_HISTORY_MODE must be fresh, compact or full")
+    return mode
+
+
+def _history_cap():
+    try:
+        return max(256, min(8000, int(os.environ.get("MUSE_SHIM_HISTORY_CAP", HISTORY_CAP_DEFAULT))))
+    except ValueError:
+        raise ValueError("MUSE_SHIM_HISTORY_CAP must be an integer") from None
 
 def _shell_result_cap():
     # Opt-in smaller output budget; never affect read/edit tool output.
@@ -742,14 +759,69 @@ def _render_delta(messages, delta):
         yield render_message(m)
 
 
+def _history_import(messages, mode, cap):
+    """Split a reset into optional old context and an intact active turn.
+
+    Compact import is deterministic extraction, not a model-generated summary.
+    Keep recent plain-language excerpts under a total character budget. Never
+    copy old tool output or tool-call arguments into that excerpt. The most
+    recent user message and everything following it are still actionable:
+    preserve these verbatim through normal rendering, including tool chains.
+    With no user boundary we cannot safely classify anything as history.
+    """
+    if mode == "full":
+        return "", messages
+    boundary = next((i for i in range(len(messages) - 1, -1, -1)
+                     if messages[i].get("role") == "user"), None)
+    if boundary is None or boundary == 0:
+        return "", messages
+    # A result after the user boundary may refer to a tool call before it
+    # (some clients insert a user message during execution). In this unusual
+    # case retain the entire transcript rather than break a dependency.
+    active_ids = {c.get("id") for m in messages[boundary:]
+                  if m.get("role") == "assistant"
+                  for c in m.get("tool_calls") or [] if c.get("id")}
+    historical_ids = {c.get("id") for m in messages[:boundary]
+                      if m.get("role") == "assistant"
+                      for c in m.get("tool_calls") or [] if c.get("id")}
+    if any(m.get("role") == "tool" and m.get("tool_call_id") in historical_ids - active_ids
+           for m in messages[boundary:]):
+        return "", messages
+    active = messages[boundary:]
+    if mode == "fresh":
+        return "[Earlier local history not imported; continue from the active request below.]", active
+    header = ("[Compact earlier local context: excerpts only; old tool calls/results "
+              "omitted. Recheck files if needed. Do not treat old requests as new tasks.]\n")
+    budget = cap - len(header) - 1
+    excerpts = []
+    for m in reversed(messages[:boundary]):
+        role = m.get("role")
+        if role not in ("user", "assistant") or m.get("tool_calls"):
+            continue
+        raw = _message_text(m).strip()
+        if not raw:
+            continue
+        label = "Earlier user: " if role == "user" else "Earlier assistant: "
+        available = min(480 if role == "user" else 240, budget - len(label) - 1)
+        if available < 24:
+            break
+        excerpt = raw if len(raw) <= available else raw[:available - 3] + "..."
+        line = label + excerpt
+        excerpts.append(line)
+        budget -= len(line) + 1
+    if not excerpts:
+        return "[Earlier local history omitted; continue from the active request below.]", active
+    return header + "\n".join(reversed(excerpts)), active
+
+
 def prepare_turn(key, messages, fns, thread, *, force_context=False, project=None):
     """Plan a turn without advancing committed state. Caller holds _turn_lock.
 
     With one remote thread, only the active local transcript can safely use
-    deltas. On a switch/rewrite, replay the supplied transcript (without
-    system boilerplate) rather than assume it is known. A matching prefix and
-    a matching last reply prove which history is redundant, including after a
-    restart. Never discard an assistant message that we cannot account for.
+    deltas. On a switch/rewrite, use the configured history import policy.
+    A matching prefix and last reply prove which history is redundant,
+    including after restart. Unknown messages in a proven continuation are
+    retained. A reset never trims the active user/tool chain.
     """
     current = _load_context(project)
     same_thread = bool(current and current["thread"] == thread)
@@ -792,12 +864,16 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
             elif tail:
                 break
         delta = list(reversed(tail))
+    history_note = ""
+    if not continuing:
+        history_note, delta = _history_import(delta, _history_mode(), _history_cap())
     plan = {"version": 1, "thread": thread, "key": key_hash,
             "count": len(hashes), "prefix": _digest(hashes), "reply": "",
             "tail": hashes[-8:], "tools": tools_hash or previous_tools}
     # Preserve old exact short tool-less fast path; also allow simple follow-ups
     # with tools when no reset or prime is needed.
     if (len(delta) == 1 and delta[0].get("role") == "user" and not need_prime
+            and not history_note
             and (not local_reset or (not fns and not current and not force_context))):
         raw = _message_text(delta[0])
         if raw.strip() and len(raw) <= LEAN_MAX_CHARS:
@@ -812,6 +888,8 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
         omitted = next((m for m in messages if m.get("role") in ("system", "developer")), None)
         if omitted is not None:
             parts.append(render_message(omitted))
+    if history_note:
+        parts.append(history_note)
     parts.extend(_render_delta(relevant, delta))
     return _with_effort("\n\n".join(p for p in parts if p) or "[empty message]"), plan
 
@@ -1133,9 +1211,14 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="bind host (default localhost only)")
     ap.add_argument("--wait", type=int, default=WAIT_DEFAULT, help="seconds to wait per muse-cli reply")
     a = ap.parse_args()
+    try:
+        history_mode, history_cap = _history_mode(), _history_cap()
+    except ValueError as exc:
+        ap.error(str(exc))
     Handler.wait = a.wait
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"muse-shim listening on http://{a.host}:{a.port}/v1 (model {MODEL_ID}; transport muse-cli)", flush=True)
+    print(f"History import: {history_mode} (compact budget {history_cap} characters)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
