@@ -92,9 +92,10 @@ fingerprint, persisted atomically to context-v1.json. Continuing requests
 send only new messages, omitting the exact assistant reply already known by
 Muse. A switch, rewrite or thread recreation replays supplied relevant
 context, without system boilerplate. Tool protocol priming is tracked per
-active remote thread, and sends are serialized. A new thread is created
-ONLY when no live stored thread exists; X-Muse-Session identifies the local
-context, never a separate remote thread. See docs/context-management.md.
+active remote thread, and sends are serialized. The default URL retains
+its shared thread. Opt-in /projects/<slug>/v1 routes maintain independent
+remote threads and context fingerprints. X-Muse-Session identifies the
+local context within a route. See docs/project-routing.md.
 
 Localhost only by default (binds 127.0.0.1). Stdlib only.
 """
@@ -106,12 +107,51 @@ THREAD_FILE = MAC_STATE / "thread.json"  # THE shared store (muse-cli-bridge use
 LEGACY_SHIM_THREAD_FILE = MAC_STATE / "shim-thread.json"  # retired; deleted, never read
 CHAT_TITLE = "Terminal (muse-cli-bridge)"
 MODEL_ID = "muse-personal"
+PROJECT_SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
+_project_threads = {}
+_stats_lock = threading.Lock()
+_stats = {"attempts": 0, "completed": 0, "input_bytes": 0, "reply_bytes": 0}
+
+def _record_attempt(text):
+    with _stats_lock:
+        _stats["attempts"] += 1
+        _stats["input_bytes"] += len(text.encode("utf-8"))
+
+def _record_reply(reply):
+    with _stats_lock:
+        _stats["completed"] += 1
+        _stats["reply_bytes"] += len(reply.encode("utf-8"))
+
+def _stats_snapshot():
+    with _stats_lock:
+        data = dict(_stats)
+    return {**data, "scope": "current process; remote send attempts and completed replies",
+            "rough_input_tokens_bytes_div_4": round(data["input_bytes"] / 4),
+            "rough_reply_tokens_bytes_div_4": round(data["reply_bytes"] / 4),
+            "actual_token_usage": None}
+
+def _project_dir(project):
+    if not isinstance(project, str) or not PROJECT_SLUG.fullmatch(project):
+        raise ValueError("invalid project name (use 1-64 letters, digits, underscores or hyphens)")
+    # Hash prevents Windows case-insensitive filename aliases and reserved names.
+    return MAC_STATE / "projects" / hashlib.sha256(project.encode("utf-8")).hexdigest()
+
+def _route(path):
+    match = re.fullmatch(r"/projects/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(/.*)", path)
+    return (match.group(1), match.group(2)) if match else (None, path)
 WAIT_DEFAULT = 300
 NOT_FOUND_MARKERS = ("not_found", "session not found", "status=404")
 RESET_NOTE = "[new local conversation in the same terminal thread]"
 TITLE_SYSTEM_MARKER = "Generate a short title"
 LEAN_MAX_CHARS = 600
 TOOL_RESULT_CAP = 8000  # chars; past this a forwarded tool result is truncated
+
+def _shell_result_cap():
+    # Opt-in smaller output budget; never affect read/edit tool output.
+    try:
+        return max(2000, min(TOOL_RESULT_CAP, int(os.environ.get("MUSE_SHIM_SHELL_CAP", TOOL_RESULT_CAP))))
+    except ValueError:
+        return TOOL_RESULT_CAP
 # Strip terminal formatting only, not printable source or ordinary whitespace.
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
@@ -319,6 +359,41 @@ def _recreate_thread():
         _retire_legacy_store()
         return _thread_id
 
+def _project_thread(project, *, replace=None):
+    """Resolve an explicitly scoped project; never adopt the default thread.
+    Called under the global turn lock, so all sends remain serialized.
+    """
+    path = _project_dir(project) / "thread.json"
+    cached = _project_threads.get(project)
+    if cached and replace is None:
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8")).get("thread_id")
+        except FileNotFoundError:
+            saved = None
+        if saved != cached:
+            _atomic_json(path, {"thread_id": cached, "project": project})
+        return cached
+    stored = None
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8")).get("thread_id")
+    except FileNotFoundError:
+        pass
+    except (ValueError, AttributeError) as exc:
+        raise RuntimeError("invalid project thread state; recover the thread.json before retrying") from exc
+    if isinstance(stored, str) and stored and stored != replace and _thread_exists(stored):
+        _project_threads[project] = stored
+        return stored
+    out = _cli_json([find_muse_cli(), "session-start", "--title", f"Terminal (Muse: {project})"], 60)
+    tid = out.get("session_id") or out.get("id")
+    if not isinstance(tid, str) or not tid:
+        raise RuntimeError("session-start returned no project thread id")
+    # Keep the new id in memory even if disk write fails; do not issue another
+    # create blindly on retry in this process.
+    _project_threads[project] = tid
+    _atomic_json(path, {"thread_id": tid, "project": project})
+    return tid
+
+
 def cli_send(thread, text, wait):
     cli = find_muse_cli()
     try:
@@ -520,7 +595,21 @@ def prime_text(fns):
             "The messages after this one are real user tasks, not a setup handshake: act on them "
             "directly (call a tool or answer), and do not reply by merely acknowledging this protocol. "
             "When you are done, reply in plain text with no muse-tool fence. "
+            "Use targeted searches, narrow reads and compact shell output; avoid repeated reads and "
+            "unnecessary tool calls. If output is truncated, request the missing relevant portion. "
             "Answer tersely: headline style, no restating context, no narrating tool use.]")
+
+def unsupported_input(messages):
+    for m in messages:
+        if m.get("role") not in ("user", "tool"):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") not in ("text", "input_text"):
+                    return True
+    return False
+
 
 def _message_text(m):
     content = (m or {}).get("content")
@@ -540,11 +629,17 @@ def render_message(m):
     content = _message_text(m)
     if role == "tool":
         content = _ANSI_ESCAPE.sub("", content or "")
-        if len(content) > TOOL_RESULT_CAP:
-            # A giant dump (a whole file, a long log) must not ride
-            # every subsequent turn; the agent can ask for more.
-            content = (content[:TOOL_RESULT_CAP]
-                       + f"\n... [truncated {len(content) - TOOL_RESULT_CAP} chars]")
+        cap = _shell_result_cap() if m.get("name") == "shell" else TOOL_RESULT_CAP
+        if len(content) > cap:
+            # For shell commands retain the tail (exit status, error details)
+            # as well as the beginning. Never rewrite surviving source lines.
+            if m.get("name") == "shell":
+                head = cap * 3 // 4
+                tail = cap - head
+                content = (content[:head] + f"\n... [omitted {len(content) - cap} chars; request a narrower result] ...\n" + content[-tail:])
+            else:
+                content = (content[:TOOL_RESULT_CAP]
+                           + f"\n... [truncated {len(content) - TOOL_RESULT_CAP} chars]")
         return f"[tool result for {m.get('name') or m.get('tool_call_id', 'tool')}]\n{content}"
     if role == "assistant" and m.get("tool_calls"):
         calls = ", ".join(f"{(c.get('function') or {}).get('name', '?')}({(c.get('function') or {}).get('arguments', '{}')})" for c in m["tool_calls"])
@@ -576,49 +671,61 @@ def _message_fingerprint(message):
                     message.get("tool_call_id")])
 
 
-def _load_context():
+def _read_context(path):
+    try:
+        if path.stat().st_size > 8192:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (isinstance(data, dict) and data.get("version") == 1
+                and isinstance(data.get("thread"), str)
+                and isinstance(data.get("count"), int) and data["count"] >= 0
+                and all(isinstance(data.get(k), str) for k in ("key", "prefix", "reply", "tools"))
+                and isinstance(data.get("tail", []), list)
+                and len(data.get("tail", [])) <= 8
+                and all(isinstance(h, str) for h in data.get("tail", []))):
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _load_context(project=None):
     global _context, _context_loaded
+    if project is not None:
+        return _read_context(_project_dir(project) / "context-v1.json")
     if not _context_loaded:
         _context_loaded = True
-        try:
-            # Fixed-size record; reject incompatible or damaged state.
-            if CONTEXT_FILE.stat().st_size > 8192:
-                return None
-            data = json.loads(CONTEXT_FILE.read_text(encoding="utf-8"))
-            if (isinstance(data, dict) and data.get("version") == 1
-                    and isinstance(data.get("thread"), str)
-                    and isinstance(data.get("count"), int) and data["count"] >= 0
-                    and all(isinstance(data.get(k), str) for k in
-                            ("key", "prefix", "reply", "tools"))
-                    and isinstance(data.get("tail", []), list)
-                    and len(data.get("tail", [])) <= 8
-                    and all(isinstance(h, str) for h in data.get("tail", []))):
-                _context = data
-        except (OSError, ValueError, TypeError):
-            pass
+        _context = _read_context(CONTEXT_FILE)
     return _context
 
 
-def _write_context(data):
-    """Atomic replacement; the last good record survives interrupted writes."""
-    global _context, _context_loaded
-    _context, _context_loaded = data, True
-    tmp = CONTEXT_FILE.with_name(CONTEXT_FILE.name + "." + uuid.uuid4().hex + ".tmp")
+def _atomic_json(path, data):
+    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:
-        CONTEXT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
                        "w", encoding="utf-8") as f:
             json.dump(data, f, separators=(",", ":"))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, CONTEXT_FILE)
-    except OSError as exc:
-        sys.stderr.write(f"[muse-shim] could not persist context: {exc}\n")
+        os.replace(tmp, path)
     finally:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _write_context(data, project=None):
+    """Atomic replacement; the last good record survives interrupted writes."""
+    global _context, _context_loaded
+    path = CONTEXT_FILE if project is None else _project_dir(project) / "context-v1.json"
+    if project is None:
+        _context, _context_loaded = data, True
+    try:
+        _atomic_json(path, data)
+    except OSError as exc:
+        sys.stderr.write(f"[muse-shim] could not persist context: {exc}\n")
 
 
 def _render_delta(messages, delta):
@@ -635,7 +742,7 @@ def _render_delta(messages, delta):
         yield render_message(m)
 
 
-def prepare_turn(key, messages, fns, thread, *, force_context=False):
+def prepare_turn(key, messages, fns, thread, *, force_context=False, project=None):
     """Plan a turn without advancing committed state. Caller holds _turn_lock.
 
     With one remote thread, only the active local transcript can safely use
@@ -644,7 +751,7 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False):
     a matching last reply prove which history is redundant, including after a
     restart. Never discard an assistant message that we cannot account for.
     """
-    current = _load_context()
+    current = _load_context(project)
     same_thread = bool(current and current["thread"] == thread)
     key_hash = _digest(key)
     relevant = [m for m in messages if m.get("role") not in ("system", "developer")]
@@ -670,7 +777,7 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False):
     tools_hash = _digest(prime) if prime else ""
     need_prime = bool(prime and tools_hash != previous_tools)
     continuing = extends or bool(overlap)
-    local_reset = not continuing and bool(current or _thread_origin == "stored" or force_context)
+    local_reset = not continuing and bool(current or (project is None and _thread_origin == "stored") or force_context)
     delta = relevant[count:] if extends else relevant[overlap:]
     if extends and delta and delta[0].get("role") == "assistant":
         if hashes[count] == current["reply"]:
@@ -709,12 +816,12 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False):
     return _with_effort("\n\n".join(p for p in parts if p) or "[empty message]"), plan
 
 
-def commit_turn(plan, content, tool_calls):
+def commit_turn(plan, content, tool_calls, project=None):
     """Only call after receiving a complete remote reply, before delivering it
     to the client. A failed send does not consume a message or prime."""
     record = dict(plan, reply=_message_fingerprint({"role": "assistant",
                   "content": content, "tool_calls": tool_calls or []}))
-    _write_context(record)
+    _write_context(record, project)
 
 
 def build_send_text(key, messages, fns, thread):
@@ -849,15 +956,19 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, code, message):
         self._json(code, {"error": {"message": message, "type": "muse_shim_error", "code": code}})
     def do_GET(self):
-        if self.path in ("/v1/models", "/models"):
+        project, path = _route(self.path)
+        if path in ("/v1/models", "/models"):
             self._json(200, {"object": "list", "data": [
                 {"id": MODEL_ID, "object": "model", "created": 0, "owned_by": "muse-cli-bridge"}]})
-        elif self.path in ("/", "/health"):
+        elif path in ("/v1/stats", "/stats"):
+            self._json(200, _stats_snapshot())
+        elif path in ("/", "/health"):
             self._json(200, {"ok": True, "service": "muse-shim", "model": MODEL_ID})
         else:
             self._error(404, f"unknown path {self.path}")
     def do_POST(self):
-        if self.path not in ("/v1/chat/completions", "/chat/completions"):
+        project, path = _route(self.path)
+        if path not in ("/v1/chat/completions", "/chat/completions"):
             self._error(404, f"unknown path {self.path}")
             return
         try:
@@ -871,6 +982,9 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, "muse-cli is not installed on this machine; run `muse-cli-bridge auth` first")
             return
         messages = body.get("messages") or []
+        if unsupported_input(messages):
+            self._error(400, "Muse bridge supports text input only; image/file content is not transported. Supply a text description or use local file tools for text files.")
+            return
         fns = render_tools(body.get("tools"))
         # /effort commands are answered locally: no agent turn, no chat
         # traffic; the stored level steers later sends (see the effort
@@ -893,21 +1007,24 @@ class Handler(BaseHTTPRequestHandler):
         # The one shared Muse chat cannot safely accept concurrent sends.
         with _turn_lock:
             try:
-                thread = ensure_thread()
-                text, plan = prepare_turn(key, messages, fns, thread)
+                thread = ensure_thread() if project is None else _project_thread(project)
+                text, plan = prepare_turn(key, messages, fns, thread, project=project)
                 sys.stderr.write(f"[muse-shim] payload {len(text.encode())}B "
                                  f"stream={bool(body.get('stream'))} tools={len(fns)}\n")
                 if body.get("stream"):
-                    self._stream_completion(body, thread, text, fns, key, plan, messages)
+                    self._stream_completion(body, thread, text, fns, key, plan, messages, project=project)
                     return
                 try:
+                    _record_attempt(text)
                     reply = cli_send(thread, text, self.wait)
                 except ThreadGoneError:
-                    thread = _recreate_thread()
-                    text, plan = prepare_turn(key, messages, fns, thread, force_context=True)
+                    thread = _recreate_thread() if project is None else _project_thread(project, replace=thread)
+                    text, plan = prepare_turn(key, messages, fns, thread, force_context=True, project=project)
+                    _record_attempt(text)
                     reply = cli_send(thread, text, self.wait)
+                _record_reply(reply)
                 content, tool_calls = parse_reply(reply)
-                commit_turn(plan, content, tool_calls)
+                commit_turn(plan, content, tool_calls, project)
             except Exception as e:
                 self._error(502, str(e))
                 return
@@ -944,7 +1061,7 @@ class Handler(BaseHTTPRequestHandler):
                          "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
                          "usage": usage})
 
-    def _stream_completion(self, body, thread, text, fns, key, plan, messages):
+    def _stream_completion(self, body, thread, text, fns, key, plan, messages, project=None):
         """True streaming: text deltas become SSE chunks as they land;
         a muse-tool reply is buffered whole and delivered atomically in
         the classic shape. Thread-gone before the first byte follows the
@@ -959,14 +1076,17 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             try:
+                _record_attempt(text)
                 final, _info = cli_send_stream(thread, text, self.wait, on_delta)
             except ThreadGoneError:
                 if writer.wrote:
                     raise
-                thread = _recreate_thread()
-                text, plan = prepare_turn(key, messages, fns, thread, force_context=True)
+                thread = _recreate_thread() if project is None else _project_thread(project, replace=thread)
+                text, plan = prepare_turn(key, messages, fns, thread, force_context=True, project=project)
                 classifier = _StreamClassifier()
+                _record_attempt(text)
                 final, _info = cli_send_stream(thread, text, self.wait, on_delta)
+            _record_reply(final)
             streamed = classifier.emitted_text()
             if classifier.mode == "tool":
                 content, tool_calls = parse_reply(final)
@@ -985,7 +1105,7 @@ class Handler(BaseHTTPRequestHandler):
                 tool_calls = None
             else:
                 content, tool_calls = parse_reply(final)
-            commit_turn(plan, content, tool_calls)
+            commit_turn(plan, content, tool_calls, project)
             if tool_calls:
                 writer.chunk({"role": "assistant", "content": None, "tool_calls": tool_calls})
                 writer.chunk({}, finish="tool_calls")
