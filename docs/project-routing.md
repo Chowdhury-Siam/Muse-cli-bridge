@@ -35,7 +35,7 @@ The bridge does not infer the current project directory from chat contents or sy
 }
 ```
 
-The snippet is a provider entry, not a complete JSON file. Copy it for other projects using unique provider IDs and corresponding URLs. Start a new OpenCode conversation when switching projects, so you do not intentionally replay the old conversation into a new thread. The first request primes the tool protocol; later recognized follow-ups omit the already delivered history. The protocol text changed in this update, so the existing default thread may also receive one new prime.
+The snippet is a provider entry, not a complete JSON file. Copy it for other projects using unique provider IDs and corresponding URLs. Start a new OpenCode conversation when switching projects, so you do not import unrelated history into a new thread. V3 bounds that import by default; see [history import](history-import.md) for Fresh, Compact and Full modes. The first request primes the tool protocol; later recognized follow-ups omit the already delivered history. A changed protocol or replacement thread may require a new prime; V3 does not change the tool protocol itself.
 
 Project state is under `~/.local/state/muse-cli-bridge/projects/<sha256-of-slug>/`, with a `thread.json` mapping and a fingerprint-only `context-v1.json`. On Windows, `~` is the user profile directory. Do not commit or share these files. If you need to reset the context for a project, stop the bridge and delete only that project's `context-v1.json`; keep `thread.json` to preserve the mapped thread. A corrupted mapping should be recovered from backup rather than blindly discarded. Do not run multiple bridge processes sharing the same state directory.
 
