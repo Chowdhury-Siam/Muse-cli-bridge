@@ -94,6 +94,14 @@ def open_chat(gw, params):
     return sid
 
 
+def emit_pre_send_error(exc, kind):
+    status = getattr(exc, "status", None)
+    retryable = status in (408, 425, 500, 502, 503, 504) or (
+        status is None and isinstance(exc, (TimeoutError, ConnectionError, OSError)))
+    emit({"type": "error", "kind": kind, "stage": "pre-send", "status": status,
+          "retryable": retryable, "message": str(exc)})
+
+
 def main():
     ap = argparse.ArgumentParser(prog="muse-stream",
         description="One streaming turn via muse-cli's gateway (NDJSON on stdout)")
@@ -116,7 +124,7 @@ def main():
     os.environ.setdefault("MUSE_NO_UPDATE_CHECK", "1")
     try:
         from muse_cli.cli import load_config, connect, is_reply, fmt_event
-        from muse_cli.gateway import GatewayError, AuthError
+        from muse_cli.gateway import AuthError
     except Exception as e:
         emit({"type": "error", "kind": "import", "message": f"muse_cli import failed: {e}"})
         return 2
@@ -127,14 +135,16 @@ def main():
         emit({"type": "error", "kind": "auth", "message": str(e)})
         return 2
     except Exception as e:
-        emit({"type": "error", "kind": "connect", "message": str(e)})
+        emit_pre_send_error(e, "connect")
         return 3
     scope = {"session_id": a.thread} if a.thread else {}
     try:
         h = gw.call_json("chat.history", body={"limit": 1, **scope})
-    except GatewayError as e:
-        emit({"type": "error", "kind": "gateway", "status": getattr(e, "status", None),
-              "message": str(e)})
+    except AuthError as e:
+        emit({"type": "error", "kind": "auth", "stage": "pre-send", "message": str(e)})
+        return 2
+    except Exception as e:
+        emit_pre_send_error(e, "history")
         return 3
     baseline = max((e.get("seq") or 0 for e in h.get("chat_events", [])), default=0)
     emit({"type": "baseline", "seq": baseline})
@@ -197,10 +207,11 @@ def main():
     time.sleep(1.0)  # let the subscription register before the send
     params = {"items": [{"type": "text", "text": text}] + images,
               "node_id": cfg["node_id"], "capabilities": {}, **scope}
+    emit({"type": "send-started"})  # delivery may be ambiguous from here onward
     try:
         open_chat(gw, params)
     except Exception as e:
-        emit({"type": "error", "kind": "gateway", "status": getattr(e, "status", None),
+        emit({"type": "error", "kind": "gateway", "stage": "send", "status": getattr(e, "status", None),
               "message": str(e)})
         return 3
     emit({"type": "sent"})
