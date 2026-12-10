@@ -37,3 +37,5 @@ If you roll back to a version that ignores or changes the context record, stop t
 
 From the source root: `python -m unittest discover -s tests -v`.
 The tests use local HTTP, mock transports and a stub streaming subprocess, not a live Muse account. They cover normal and post-restart follow-ups, tool results, tool changes, context switching, trimmed and rewritten history, failed sends, deleted-thread recovery, concurrent requests, bounded history import in all three modes, active tool chains, project-switch streaming, and real SSE framing. The suite explicitly isolates all test state from the installed user profile, including Windows.
+
+V6 verifies missing sessions before changing thread mappings and preserves the last successful context and protocol records during transient errors. See [V6 thread recovery](v6-recovery.md).
