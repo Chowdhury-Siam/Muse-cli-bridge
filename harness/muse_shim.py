@@ -92,8 +92,10 @@ tracked by a compact prefix fingerprint, count and returned assistant reply
 fingerprint, persisted atomically to context-v1.json. Continuing requests
 send only new messages, omitting the exact assistant reply already known by
 Muse. A switch, rewrite or thread recreation uses the configured history
-import policy (compact by default), without system boilerplate. Tool protocol priming is tracked per
-active remote thread, and sends are serialized. The default URL retains
+import policy (compact by default), without system boilerplate. V5 persists the
+compact tool catalog independently of transcript tracking in protocol-v1.json;
+new local conversations do not need a full prime on the same known remote
+thread. Changed catalogs receive incremental updates, and sends are serialized. The default URL retains
 its shared thread. Opt-in /projects/<slug>/v1 routes maintain independent
 remote threads and context fingerprints. X-Muse-Session identifies the
 local context within a route. See docs/project-routing.md.
@@ -144,7 +146,7 @@ def _route(path):
     return (match.group(1), match.group(2)) if match else (None, path)
 WAIT_DEFAULT = 300
 NOT_FOUND_MARKERS = ("not_found", "session not found", "status=404")
-RESET_NOTE = "[new local conversation in the same terminal thread]"
+RESET_NOTE = "[new local conversation; keep tool protocol; focus on current task]"
 TITLE_SYSTEM_MARKER = "Generate a short title"
 LEAN_MAX_CHARS = 600
 TOOL_RESULT_CAP = 8000  # chars; past this a forwarded tool result is truncated
@@ -618,7 +620,7 @@ def compact_tool_line(fn):
 PARALLEL_SAFE = {"read", "glob", "grep", "webfetch", "websearch"}
 MAX_PARALLEL = 8
 
-def prime_text(fns, parallel=True):
+def _legacy_prime_text(fns, parallel=True):
     lines = "\n".join(compact_tool_line(fn) for fn in fns)
     safe = sorted(PARALLEL_SAFE & {fn["name"] for fn in fns})
     batch = ("For independent read-only tools (" + ", ".join(safe) + "), you may send one fenced muse-tool block containing a JSON array of up to 8 {\"tool\": name, \"args\": object} calls. Never batch edits, shell commands, dependent operations, or tools that can mutate state. " if parallel and safe else "One call per reply. ")
@@ -636,6 +638,140 @@ def prime_text(fns, parallel=True):
             "Use targeted searches, narrow reads and compact shell output; avoid repeated reads and "
             "unnecessary tool calls. If output is truncated, request the missing relevant portion. "
             "Answer tersely: headline style, no restating context, no narrating tool use.]")
+
+# Protocol identity is separate from local transcript identity.  A tool catalog
+# may survive many local chats, and even a lost/corrupt transcript record.
+# Bump this revision if the wire grammar or batch safety semantics change.
+PROTOCOL_REVISION = 1
+
+
+def _batch_instruction(fns, parallel):
+    safe = sorted(PARALLEL_SAFE & {fn["name"] for fn in fns})
+    if parallel and safe:
+        return ("For independent read-only tools (" + ", ".join(safe) +
+                "), a JSON array of up to 8 calls is allowed. Never batch writes, shell or dependent calls.")
+    return "One call per reply; no batches."
+
+
+def prime_text(fns, parallel=True):
+    lines = "\n".join(compact_tool_line(fn) for fn in sorted(fns, key=lambda fn: fn["name"]))
+    return ("[muse-shim protocol: local coding tools (arg types; ? = optional):\n" + lines +
+            "\nTo call a tool, reply ONLY with a fenced block: ```muse-tool "
+            '{"tool":"<name>","args":{<arguments>}} ```.' + " Use exact argument names. " +
+            _batch_instruction(fns, parallel) +
+            " Results arrive as user messages; batch results are numbered. Act on the current task, "
+            "not on setup. Otherwise reply in plain text. Use narrow reads/searches and compact shell output; "
+            "request missing parts if truncated. Be concise.]" )
+
+
+def _protocol_path(project=None):
+    root = CONTEXT_FILE.parent if project is None else _project_dir(project)
+    return root / "protocol-v1.json"
+
+
+def _protocol_catalog(fns):
+    # Hash only the effective compact representation, not irrelevant JSON
+    # metadata, argument property ordering, or tool-list ordering. Normalize
+    # unordered short enum lists without changing the visible tool syntax.
+    catalog = {}
+    for fn in fns:
+        schema = fn.get("args_schema") or {}
+        props = schema.get("properties") or {}
+        normalized = {}
+        for name, prop in props.items():
+            if isinstance(prop, dict) and isinstance(prop.get("enum"), list):
+                prop = dict(prop, enum=sorted(prop["enum"], key=lambda v: json.dumps(v, sort_keys=True)))
+            normalized[name] = prop
+        canonical = dict(fn, args_schema=dict(schema, properties=normalized))
+        catalog[_digest(fn["name"])] = _digest(compact_tool_line(canonical))
+    return catalog
+
+
+def _read_protocol(project=None):
+    path = _protocol_path(project)
+    try:
+        if path.stat().st_size > 262144:
+            return None, "invalid-state"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if (isinstance(record, dict) and record.get("version") == PROTOCOL_REVISION
+                and isinstance(record.get("thread"), str)
+                and isinstance(record.get("catalog"), dict)
+                and all(isinstance(k, str) and isinstance(v, str) and
+                        re.fullmatch(r"[0-9a-f]{64}", k) and re.fullmatch(r"[0-9a-f]{64}", v)
+                        for k, v in record["catalog"].items())
+                and isinstance(record.get("batch"), str)
+                and isinstance(record.get("enabled"), bool)):
+            return record, "loaded"
+        return None, "invalid-state"
+    except FileNotFoundError:
+        return None, "missing-state"
+    except (OSError, ValueError, TypeError):
+        return None, "invalid-state"
+
+
+def _prepare_protocol(fns, thread, current, project, parallel, force_context):
+    """Return wire text, a pending fingerprint-only record and diagnostic.
+
+    Never reuse a different thread's catalog. New local conversations and
+    lost history alone do not invalidate a known remote catalog. A catalog
+    update explicitly replaces the allowed names and batching rules while
+    transmitting only new/changed tool lines. No tool calls are permitted on
+    a tool-less request; restoring a suspended unchanged catalog is cheap.
+    """
+    fns = sorted(fns, key=lambda fn: fn["name"])
+    catalog = _protocol_catalog(fns)
+    batch = _batch_instruction(fns, parallel)
+    record = {"version": PROTOCOL_REVISION, "thread": thread, "catalog": catalog,
+              "batch": _digest(batch), "enabled": bool(fns)}
+    prior, reason = _read_protocol(project)
+    legacy = _digest(_legacy_prime_text(fns, parallel=parallel)) if fns else ""
+    # Adopt an exact V4 fingerprint once; the old grammar is compatible.
+    # Do not migrate from corrupt V5 state or after thread replacement.
+    legacy_context = bool(current and current.get("thread") == thread
+                          and "protocol_revision" not in current)
+    # A rollback to V4 can change the remote catalog without updating the
+    # V5 file. Prefer the last successful V4 record in that case. Never use
+    # V4 migration to hide a corrupt V5 file or to bypass thread recovery.
+    if prior is not None and legacy_context:
+        prior, reason = None, "legacy-context"
+    if (prior is None and reason in ("missing-state", "legacy-context")
+            and legacy_context and not force_context and fns and current.get("tools") == legacy):
+        return "", record, "migrated-v4", legacy
+    if (prior is None and legacy_context and not force_context and not fns
+            and current.get("tools")):
+        return ("[Tool protocol update: no tools available for this request. Reply in text.]",
+                record, "suspended:legacy", legacy)
+    if force_context or (prior and prior["thread"] != thread):
+        prior, reason = None, "thread-replaced"
+    if prior is None:
+        return (prime_text(fns, parallel) if fns else "", record,
+                "full:" + reason if fns else "none", legacy)
+    if not fns:
+        # Retain the catalog for future restoration, but disable use now.
+        record = dict(prior, enabled=False)
+        return ("[Tool protocol update: no tools available for this request. Reply in text.]"
+                if prior["enabled"] else "", record,
+                "suspended" if prior["enabled"] else "none", legacy)
+    if not prior["catalog"]:
+        return prime_text(fns, parallel), record, "full:first-tools", legacy
+    if prior["catalog"] == catalog and prior["batch"] == record["batch"] and prior["enabled"]:
+        return "", record, "reused", legacy
+    changed = [compact_tool_line(fn) for fn in fns
+               if prior["catalog"].get(_digest(fn["name"])) != catalog[_digest(fn["name"])]]
+    allowed = ", ".join(fn["name"] for fn in fns)
+    text = ("[Tool protocol update: only these tools are now available: " + allowed +
+            ". Retain unchanged definitions and the muse-tool fence format. " + batch)
+    if changed:
+        text += "\nNew/replacement definitions:\n" + "\n".join(changed)
+    text += "]"
+    added = len(catalog.keys() - prior["catalog"].keys())
+    removed = len(prior["catalog"].keys() - catalog.keys())
+    modified = len(changed) - added
+    why = (f"delta:added={added},changed={modified},removed={removed},"
+           f"batch_changed={int(prior['batch'] != record['batch'])},"
+           f"resumed={int(not prior['enabled'])}")
+    return text, record, why, legacy
+
 
 class ImageInputError(ValueError):
     """Invalid or unsupported image/attachment input."""
@@ -940,13 +1076,14 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
             if hashes[:size] == known[-size:]:
                 overlap = size
                 break
-    previous_tools = current["tools"] if same_thread and not force_context else ""
-    # Hash the actual compact protocol, not unused JSON schema detail/order.
-    prime = prime_text(sorted(fns, key=lambda fn: fn["name"]), parallel=parallel) if fns else ""
-    tools_hash = _digest(prime) if prime else ""
-    need_prime = bool(prime and tools_hash != previous_tools)
+    prime, protocol_record, protocol_reason, legacy_hash = _prepare_protocol(
+        fns, thread, current, project, parallel, force_context)
+    need_prime = bool(prime)
     continuing = extends or bool(overlap)
-    local_reset = not continuing and bool(current or (project is None and _thread_origin == "stored") or force_context)
+    known_protocol = (protocol_reason in ("reused", "migrated-v4", "suspended", "suspended:legacy")
+                      or protocol_reason.startswith("delta:"))
+    local_reset = not continuing and bool(current or known_protocol or
+                                          (project is None and _thread_origin == "stored") or force_context)
     delta = relevant[count:] if extends else relevant[overlap:]
     if extends and delta and delta[0].get("role") == "assistant":
         if hashes[count] == current["reply"]:
@@ -966,7 +1103,26 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
         history_note, delta = _history_import(delta, _history_mode(), _history_cap())
     plan = {"version": 1, "thread": thread, "key": key_hash,
             "count": len(hashes), "prefix": _digest(hashes), "reply": "",
-            "tail": hashes[-8:], "tools": tools_hash or previous_tools}
+            "tail": hashes[-8:], "tools": legacy_hash,
+            "protocol_revision": PROTOCOL_REVISION, "_protocol": protocol_record}
+    # Diagnostics contain no prompts, schemas, credentials or thread IDs.
+    if extends:
+        context_reason = "continued:prefix"
+    elif overlap:
+        context_reason = "continued:overlap"
+    elif force_context:
+        context_reason = "reset:thread-recovery"
+    elif not current:
+        context_reason = "reset:no-history-state" if local_reset else "initial:no-history-state"
+    elif not same_thread:
+        context_reason = "reset:thread-changed"
+    elif current["key"] != key_hash:
+        context_reason = "reset:local-session-changed"
+    else:
+        context_reason = "reset:transcript-mismatch"
+    sys.stderr.write(f"[muse-shim] protocol={protocol_reason} "
+                     f"protocol_bytes={len(prime.encode('utf-8'))} "
+                     f"context={context_reason}\n")
     # Native image bytes are only taken from the actual delta (not old known
     # messages or compact history). Never persist image bytes in context state.
     images = _collect_images(delta)
@@ -985,8 +1141,8 @@ def prepare_turn(key, messages, fns, thread, *, force_context=False, project=Non
         parts.append(RESET_NOTE)
     if need_prime:
         parts.append(prime)
-    if not continuing:
-        # A single omission note, only when initializing/resetting context.
+    if not continuing and protocol_reason.startswith("full:"):
+        # A single omission note only with a complete initial protocol.
         omitted = next((m for m in messages if m.get("role") in ("system", "developer")), None)
         if omitted is not None:
             parts.append(render_message(omitted))
@@ -1001,6 +1157,13 @@ def commit_turn(plan, content, tool_calls, project=None):
     to the client. A failed send does not consume a message or prime."""
     record = dict({k: v for k, v in plan.items() if not k.startswith("_")}, reply=_message_fingerprint({"role": "assistant",
                   "content": content, "tool_calls": tool_calls or []}))
+    # Record successful remote delivery independently of local transcript
+    # tracking. Both writes are atomic; failed sends never enter this path.
+    if plan.get("_protocol") is not None:
+        try:
+            _atomic_json(_protocol_path(project), plan["_protocol"])
+        except OSError as exc:
+            sys.stderr.write(f"[muse-shim] could not persist protocol: {exc}\n")
     _write_context(record, project)
 
 
@@ -1414,6 +1577,7 @@ def main():
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"muse-shim listening on http://{a.host}:{a.port}/v1 (model {MODEL_ID}; transport muse-cli)", flush=True)
     print(f"History import: {history_mode} (compact budget {history_cap} characters)", flush=True)
+    print("Protocol tracking: persistent V5 catalog, incremental updates enabled", flush=True)
     print(f"Native images: {'experimental enabled' if images_enabled() else 'disabled'}; parallel read-only tools: {'enabled' if _parallel_allowed({}) else 'disabled'}", flush=True)
     try:
         srv.serve_forever()
